@@ -28,7 +28,24 @@
 #include <functional>
 #include <mutex>
 #include <span>
+
+// Platforms without std::mutex or std::this_thread (e.g. RTOS toolchains) can provide
+// HdlcppConfig.hpp, defining Hdlcpp::Mutex (with lock()/unlock()) and Hdlcpp::sleepMilliseconds()
+#if __has_include(<HdlcppConfig.hpp>)
+#include <HdlcppConfig.hpp>
+#else
+#include <chrono>
 #include <thread>
+
+namespace Hdlcpp {
+using Mutex = std::mutex;
+
+inline void sleepMilliseconds(uint16_t milliseconds)
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+}
+} // namespace Hdlcpp
+#endif
 
 namespace Hdlcpp {
 
@@ -228,7 +245,7 @@ public:
         if (!buffer.data() || buffer.empty())
             return -EINVAL;
 
-        std::lock_guard<std::mutex> writeLock(writeMutex);
+        std::lock_guard<Mutex> writeLock(writeMutex);
 
         nextSequenceNumber(writeSequenceNumber);
 
@@ -249,7 +266,7 @@ public:
                     return buffer.size();
                 }
 
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                sleepMilliseconds(1);
             }
 
             result = -ETIME;
@@ -366,6 +383,7 @@ protected:
     {
         uint8_t value = 0;
         bool controlEscape = false;
+        bool destinationOverflow = false;
         uint16_t i, fcs16Value = Fcs16InitValue, sourceSize = source.size();
         int result = -1, frameStartIndex = -1, frameStopIndex = -1, destinationIndex = 0;
 
@@ -414,7 +432,10 @@ protected:
                     } else if (i == controlByteIndex) {
                         decodeControlByte(value, frame, sequenceNumber);
                     } else if (i > controlByteIndex) {
-                        destination[destinationIndex++] = value;
+                        if (static_cast<size_t>(destinationIndex) < destination.size())
+                            destination[destinationIndex++] = value;
+                        else
+                            destinationOverflow = true;
                     }
                 }
             }
@@ -426,7 +447,10 @@ protected:
             result = -ENOMSG;
         } else {
             // A frame is at least 4 bytes in size and has a valid FCS value
-            if ((frameStopIndex >= (frameStartIndex + 4)) && (fcs16Value == Fcs16GoodValue)) {
+            if (destinationOverflow) {
+                // Dropped: the frame doesn't fit the destination
+                result = -EMSGSIZE;
+            } else if ((frameStopIndex >= (frameStartIndex + 4)) && (fcs16Value == Fcs16GoodValue)) {
                 result = destinationIndex - sizeof(fcs16Value);
             } else {
                 result = -EIO;
@@ -440,7 +464,7 @@ protected:
 
     int writeFrame(TransportAddress address, Frame frame, uint8_t sequenceNumber, ConstContainer data)
     {
-        std::lock_guard<std::mutex> writeLock(writeFrameMutex);
+        std::lock_guard<Mutex> writeLock(writeFrameMutex);
 
         int result;
 
@@ -554,8 +578,8 @@ protected:
 
     // Whenever writeMutex and writeFrameMutex both needs to be locked from the
     // same thread, writeMutex must be locked first.
-    std::mutex writeMutex;
-    std::mutex writeFrameMutex;
+    Mutex writeMutex;
+    Mutex writeFrameMutex;
 
     TransportRead transportRead;
     TransportWrite transportWrite;
