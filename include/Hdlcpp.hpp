@@ -225,6 +225,9 @@ public:
                 case FrameNack:
                     writeResult = readFrame;
                     break;
+                case FrameUnnumbered:
+                    // UI frames are not acknowledged and carry no sequence number
+                    return { result, address };
                 }
             } else if ((result == -EIO) && (readFrame == FrameData)) {
                 writeFrame(address, FrameNack, readSequenceNumber, {});
@@ -275,6 +278,27 @@ public:
         return result;
     }
 
+    //! @brief Writes data in an unnumbered information (UI) frame (thread safe)
+    //! @details The receiver doesn't acknowledge UI frames, so this returns once the frame
+    //! is written to the transport. Use it on links where the transport confirms delivery.
+    //! @param address Address of the receiver
+    //! @param buffer Buffer storing the data to be sent
+    //! @return The number of bytes sent if positive or an error code from <cerrno>
+    virtual int writeUnnumbered(TransportAddress address, ConstContainer buffer)
+    {
+        int result;
+
+        if (!buffer.data() || buffer.empty())
+            return -EINVAL;
+
+        std::lock_guard<Mutex> writeLock(writeMutex);
+
+        if ((result = writeFrame(address, FrameUnnumbered, 0, buffer)) <= 0)
+            return result;
+
+        return buffer.size();
+    }
+
     //! @brief Closes the reading
     virtual void close()
     {
@@ -286,6 +310,7 @@ protected:
         FrameData,
         FrameAck,
         FrameNack,
+        FrameUnnumbered,
     };
 
     enum Control {
@@ -353,7 +378,7 @@ protected:
         if (escape(value, destination) < 0)
             return -EINVAL;
 
-        if (frame == FrameData) {
+        if ((frame == FrameData) || (frame == FrameUnnumbered)) {
             if (!source.data() || source.empty())
                 return -EINVAL;
 
@@ -510,6 +535,10 @@ protected:
             value |= (ControlTypeReject << ControlSFrameTypeBit);
             value |= (1 << ControlSFrameBit);
             break;
+        case FrameUnnumbered:
+            // Create the HDLC UI (U-frame) control byte with Poll bit cleared
+            value = ControlUnnumberedInformation;
+            break;
         }
 
         return value;
@@ -517,13 +546,16 @@ protected:
 
     static void decodeControlByte(uint8_t value, Frame& frame, uint8_t& sequenceNumber)
     {
-        // Check if the frame is a S-frame
-        if ((value >> ControlSFrameBit) & 0x1) {
+        // Check if the frame is a U-frame (both low bits set), of which only UI is supported
+        if ((value & ControlUFrameMask) == ControlUFrameMask) {
+            frame = ((value & ~(1 << ControlPollBit)) == ControlUnnumberedInformation) ? FrameUnnumbered : FrameNack;
+            sequenceNumber = 0;
+        } else if ((value >> ControlSFrameBit) & 0x1) {
             // Check if S-frame type is a Receive Ready (ACK)
             if (((value >> ControlSFrameTypeBit) & 0x3) == ControlTypeReceiveReady) {
                 frame = FrameAck;
             } else {
-                // Assume it is an NACK since Receive Not Ready, Selective Reject and U-frames are not supported
+                // Assume it is an NACK since Receive Not Ready and Selective Reject are not supported
                 frame = FrameNack;
             }
 
@@ -575,6 +607,8 @@ protected:
     static constexpr uint16_t Fcs16GoodValue = 0xf0b8;
     static constexpr uint8_t FlagSequence = 0x7e;
     static constexpr uint8_t ControlEscape = 0x7d;
+    static constexpr uint8_t ControlUFrameMask = 0x03;
+    static constexpr uint8_t ControlUnnumberedInformation = 0x03;
 
     // Whenever writeMutex and writeFrameMutex both needs to be locked from the
     // same thread, writeMutex must be locked first.

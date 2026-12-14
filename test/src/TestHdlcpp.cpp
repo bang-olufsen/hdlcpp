@@ -40,6 +40,7 @@ public:
     const uint8_t frameNack_seq1[6] = { 0x7e, 0xff, 0x29, 0x44, 0x4c, 0x7e };
     const uint8_t frameData_seq1[7] = { 0x7e, 0xff, 0x12, 0x55, 0x36, 0xa3, 0x7e };
     const uint8_t frameData_seq2[7] = { 0x7e, 0xff, 0x14, 0x55, 0xE6, 0xF7, 0x7e };
+    const uint8_t frameUnnumbered[7] = { 0x7e, 0xff, 0x03, 0x55, 0x7f, 0x2f, 0x7e };
     const uint8_t frameDataInvalid[7] = { 0x7e, 0xff, 0x12, 0x33, 0x67, 0xf8, 0x7e };
     const uint8_t frameDataDoubleFlagSequence[9] = { 0x7e, 0x7e, 0xff, 0x12, 0x55, 0x36, 0xa3, 0x7e, 0x7e };
 
@@ -177,6 +178,70 @@ TEST_CASE_METHOD(HdlcppFixture, "hdlcpp test", "[single-file]")
         CHECK(hdlcpp->read(dataBuffer).size == 1);
         CHECK(dataBuffer[0] == frameData_seq2[3]);
         CHECK(std::memcmp(frameAck_seq3, writeBuffer.data(), sizeof(frameAck_seq3)) == 0);
+    }
+
+    SECTION("Test writeUnnumbered with invalid input")
+    {
+        CHECK(hdlcpp->writeUnnumbered(Hdlcpp::AddressBroadcast, { dataBuffer, 0 }) == -EINVAL);
+        CHECK(hdlcpp->writeUnnumbered(Hdlcpp::AddressBroadcast, {}) == -EINVAL);
+    }
+
+    SECTION("Test writeUnnumbered with valid 1 byte data input")
+    {
+        CHECK(hdlcpp->writeUnnumbered(Hdlcpp::AddressBroadcast, { &frameUnnumbered[3], 1 }) == 1);
+        CHECK(writeBuffer.size() == sizeof(frameUnnumbered));
+        CHECK(std::memcmp(frameUnnumbered, writeBuffer.data(), sizeof(frameUnnumbered)) == 0);
+        // No sequence number is consumed by UI frames
+        CHECK(hdlcpp->writeSequenceNumber == 0);
+    }
+
+    SECTION("Test read of UI frames, not ack'ed and not discarded as duplicates")
+    {
+        readBuffer.assign(frameUnnumbered, frameUnnumbered + sizeof(frameUnnumbered));
+        CHECK(hdlcpp->read(dataBuffer).size == 1);
+        CHECK(dataBuffer[0] == frameUnnumbered[3]);
+        CHECK(writeBuffer.empty());
+
+        dataBuffer[0] = 0;
+        CHECK(hdlcpp->read(dataBuffer).size == 1);
+        CHECK(dataBuffer[0] == frameUnnumbered[3]);
+        CHECK(writeBuffer.empty());
+    }
+
+    SECTION("Test read of UI frame with Poll bit set")
+    {
+        uint8_t frame[16] {};
+        uint8_t data { 0x55 };
+        uint8_t sequenceNumber { 0 };
+        auto encodeFrame { Hdlcpp::Hdlcpp::FrameUnnumbered };
+        const int size { hdlcpp->encode(Hdlcpp::AddressBroadcast, encodeFrame, sequenceNumber, { &data, 1 }, { frame }) };
+        REQUIRE(size > 0);
+        // The control byte is not escaped, so it is the third byte
+        CHECK(frame[2] == 0x03);
+
+        Hdlcpp::Hdlcpp::Frame decodeFrame { Hdlcpp::Hdlcpp::FrameData };
+        Hdlcpp::Hdlcpp::decodeControlByte(0x13, decodeFrame, sequenceNumber);
+        CHECK(decodeFrame == Hdlcpp::Hdlcpp::FrameUnnumbered);
+    }
+
+    SECTION("Test read of invalid UI frame is not nack'ed")
+    {
+        uint8_t frame[7];
+        std::memcpy(frame, frameUnnumbered, sizeof(frame));
+        frame[4] ^= 0x01;
+        readBuffer.assign(frame, frame + sizeof(frame));
+        CHECK(hdlcpp->read(dataBuffer).size == -EIO);
+        CHECK(writeBuffer.empty());
+    }
+
+    SECTION("Test I-frames are still ack'ed after a UI frame")
+    {
+        readBuffer.assign(frameUnnumbered, frameUnnumbered + sizeof(frameUnnumbered));
+        CHECK(hdlcpp->read(dataBuffer).size == 1);
+
+        readBuffer.assign(frameData_seq1, frameData_seq1 + sizeof(frameData_seq1));
+        CHECK(hdlcpp->read(dataBuffer).size == 1);
+        CHECK(std::memcmp(frameAck_seq2, writeBuffer.data(), sizeof(frameAck_seq2)) == 0);
     }
 
     SECTION("Test read of ack frame")
