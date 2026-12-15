@@ -73,7 +73,7 @@ hdlcpp = std::make_shared<Hdlcpp::Hdlcpp>(
     readBuffer, writeBuffer, writeTimeout, writeRetries);
 ```
 
-`readBuffer` holds the largest payload, `writeBuffer` `Hdlcpp::encodedSizeMax()` of it. `read()` must run in a thread of its own, as it receives the ACKs `write()` waits for. Platforms without `std::mutex` or `std::this_thread` can provide `HdlcppConfig.hpp` with `Hdlcpp::Mutex` and `Hdlcpp::sleepMilliseconds()`.
+`readBuffer` holds the largest payload, `writeBuffer` `Hdlcpp::encodedSizeMax()` of it. `read()` must run in a thread of its own, as it receives the ACKs `write()` waits for. The platform hooks it needs (`Hdlcpp::Mutex`, `Hdlcpp::sleepMilliseconds()`) are in `HdlcppStd.hpp` and `HdlcppZephyr.hpp`, picked by `HdlcppPlatform.hpp`. Other platforms can provide their own in `HdlcppConfig.hpp`.
 
 ## Zephyr
 

@@ -37,70 +37,14 @@
 #include <cstdint>
 #include <span>
 
-// The number of addresses Link keeps sequence numbers for
-#ifndef HDLCPP_MAX_ADDRESSES
-#define HDLCPP_MAX_ADDRESSES 8
-#endif
-
-// Set to 0 to leave out the blocking Hdlcpp wrapper, and with it std::function and the platform
-// hooks below (the Zephyr module does so unless CONFIG_HDLCPP_BLOCKING)
-#ifndef HDLCPP_BLOCKING
-#define HDLCPP_BLOCKING 1
-#endif
+// Settings (HDLCPP_MAX_ADDRESSES, HDLCPP_BLOCKING) and the platform hooks of the blocking wrapper
+#include "HdlcppPlatform.hpp"
 
 #if HDLCPP_BLOCKING
 #include <atomic>
 #include <functional>
 #include <mutex>
-
-// The blocking wrapper needs Hdlcpp::Mutex (with lock()/unlock()) and Hdlcpp::sleepMilliseconds().
-// Other platforms without std::mutex or std::this_thread can provide them in HdlcppConfig.hpp.
-#if __has_include(<HdlcppConfig.hpp>)
-#include <HdlcppConfig.hpp>
-#elif defined(__ZEPHYR__)
-#include <zephyr/kernel.h>
-
-namespace Hdlcpp {
-class Mutex {
-public:
-    Mutex()
-    {
-        k_mutex_init(&m_mutex);
-    }
-
-    void lock()
-    {
-        k_mutex_lock(&m_mutex, K_FOREVER);
-    }
-
-    void unlock()
-    {
-        k_mutex_unlock(&m_mutex);
-    }
-
-private:
-    k_mutex m_mutex;
-};
-
-inline void sleepMilliseconds(uint16_t milliseconds)
-{
-    k_msleep(milliseconds);
-}
-} // namespace Hdlcpp
-#else
-#include <chrono>
-#include <thread>
-
-namespace Hdlcpp {
-using Mutex = std::mutex;
-
-inline void sleepMilliseconds(uint16_t milliseconds)
-{
-    std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
-}
-} // namespace Hdlcpp
 #endif
-#endif // HDLCPP_BLOCKING
 
 namespace Hdlcpp {
 
