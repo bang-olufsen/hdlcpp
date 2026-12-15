@@ -22,11 +22,21 @@
 
 #pragma once
 
-// The core of hdlcpp: Frame, encode() and Decoder. They do no I/O, take no locks, don't allocate
-// and don't block, and the caller owns all buffers.
+// Two ways to use hdlcpp, sharing encode(), Decoder and Frame:
 //
-// Include this header only.
+// - Link<Mode::Chunked>: non-blocking, no write buffer. Frames are encoded through a small chunk,
+//   so an I-frame that isn't acknowledged is Lost: it can't be retransmitted.
+// - Link<Mode::Buffered>: non-blocking, with a write buffer. The outstanding I-frame is kept and
+//   retransmitted after a NACK or timeout.
+//
+// A Link does no I/O, takes no locks, doesn't allocate and doesn't block: it runs in one context
+// (e.g. a work queue) and the caller owns all buffers.
+//
+// Include this header only: it includes the parts the configuration needs (platform/Platform.hpp).
+
+#include <hdlcpp/platform/Platform.hpp>
 
 #include <hdlcpp/core/Decoder.hpp>
 #include <hdlcpp/core/Encode.hpp>
 #include <hdlcpp/core/Frame.hpp>
+#include <hdlcpp/core/Link.hpp>
