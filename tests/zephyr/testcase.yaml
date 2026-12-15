@@ -1,0 +1,9 @@
+common:
+  tags: hdlcpp
+  integration_platforms:
+    - native_sim
+tests:
+  hdlcpp.core: {}
+  hdlcpp.blocking:
+    extra_configs:
+      - CONFIG_HDLCPP_BLOCKING=y

@@ -61,6 +61,24 @@ hdlcpp = std::make_shared<Hdlcpp::Hdlcpp>(
 
 `readBuffer` holds the largest payload, `writeBuffer` `Hdlcpp::encodedSizeMax()` of it. `read()` must run in a thread of its own, as it receives the ACKs `write()` waits for. Platforms without `std::mutex` or `std::this_thread` can provide `HdlcppConfig.hpp` with `Hdlcpp::Mutex` and `Hdlcpp::sleepMilliseconds()`.
 
+## Zephyr
+
+The repository is a Zephyr module (`zephyr/module.yml`). Add it to your `west.yml`:
+
+```yaml
+    - name: hdlcpp
+      url: https://github.com/bang-olufsen/hdlcpp.git
+      revision: <sha>
+      path: modules/lib/hdlcpp
+```
+
+and enable it with `CONFIG_HDLCPP=y` (needs `CONFIG_CPP` and C++20). Options:
+
+* `CONFIG_HDLCPP_MAX_ADDRESSES`: the addresses `Link` keeps sequence numbers for (default 8).
+* `CONFIG_HDLCPP_BLOCKING`: the blocking `Hdlcpp::Hdlcpp` wrapper, on a `k_mutex` and `k_msleep()` (default off: use the core from a work queue).
+
+The module's Ztest suite runs with `west twister -T tests/zephyr -p native_sim` (add `-x ZEPHYR_EXTRA_MODULES=<hdlcpp>` when hdlcpp isn't in the west workspace).
+
 ## Python binding
 
 A python binding made using [pybind11](https://github.com/pybind/pybind11) can be found under the [python](https://github.com/bang-olufsen/hdlcpp/tree/master/python) folder which can be used e.g. for automated testing.

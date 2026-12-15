@@ -31,20 +31,62 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <mutex>
 #include <span>
 
-// Platforms without std::mutex or std::this_thread (e.g. RTOS toolchains) can provide
-// HdlcppConfig.hpp, defining Hdlcpp::Mutex (with lock()/unlock()) and Hdlcpp::sleepMilliseconds().
-// Only the blocking Hdlcpp wrapper uses them.
+// The number of addresses Link keeps sequence numbers for
+#ifndef HDLCPP_MAX_ADDRESSES
+#define HDLCPP_MAX_ADDRESSES 8
+#endif
+
+// Set to 0 to leave out the blocking Hdlcpp wrapper, and with it std::function and the platform
+// hooks below (the Zephyr module does so unless CONFIG_HDLCPP_BLOCKING)
+#ifndef HDLCPP_BLOCKING
+#define HDLCPP_BLOCKING 1
+#endif
+
+#if HDLCPP_BLOCKING
+#include <atomic>
+#include <functional>
+#include <mutex>
+
+// The blocking wrapper needs Hdlcpp::Mutex (with lock()/unlock()) and Hdlcpp::sleepMilliseconds().
+// Other platforms without std::mutex or std::this_thread can provide them in HdlcppConfig.hpp.
 #if __has_include(<HdlcppConfig.hpp>)
 #include <HdlcppConfig.hpp>
+#elif defined(__ZEPHYR__)
+#include <zephyr/kernel.h>
+
+namespace Hdlcpp {
+class Mutex {
+public:
+    Mutex()
+    {
+        k_mutex_init(&m_mutex);
+    }
+
+    void lock()
+    {
+        k_mutex_lock(&m_mutex, K_FOREVER);
+    }
+
+    void unlock()
+    {
+        k_mutex_unlock(&m_mutex);
+    }
+
+private:
+    k_mutex m_mutex;
+};
+
+inline void sleepMilliseconds(uint16_t milliseconds)
+{
+    k_msleep(milliseconds);
+}
+} // namespace Hdlcpp
 #else
 #include <chrono>
 #include <thread>
@@ -58,11 +100,7 @@ inline void sleepMilliseconds(uint16_t milliseconds)
 }
 } // namespace Hdlcpp
 #endif
-
-// The number of addresses Link keeps sequence numbers for
-#ifndef HDLCPP_MAX_ADDRESSES
-#define HDLCPP_MAX_ADDRESSES 8
-#endif
+#endif // HDLCPP_BLOCKING
 
 namespace Hdlcpp {
 
@@ -533,6 +571,7 @@ private:
     Outstanding m_outstanding {};
 };
 
+#if HDLCPP_BLOCKING
 using TransportRead = std::function<int(std::span<uint8_t> buffer)>;
 using TransportWrite = std::function<int(std::span<const uint8_t> buffer)>;
 
@@ -752,5 +791,7 @@ protected:
     std::atomic<Event> m_writeEvent { Event::None };
     std::atomic<bool> m_stopped { false };
 };
+
+#endif // HDLCPP_BLOCKING
 
 } // namespace Hdlcpp

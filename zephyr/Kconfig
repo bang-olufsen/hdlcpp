@@ -1,0 +1,32 @@
+# Copyright (c) 2020 Bang & Olufsen a/s
+# SPDX-License-Identifier: MIT
+
+config HDLCPP
+	bool "hdlcpp HDLC framing"
+	depends on CPP
+	depends on STD_CPP_VERSION >= 202002
+	# <span>, <array> and <algorithm> are not in the minimal C++ library
+	select REQUIRES_FULL_LIBCPP
+	help
+	  Header-only HDLC framing (hdlcpp): encode(), Decoder and Link, which
+	  do no I/O, take no locks, don't allocate and don't block.
+
+if HDLCPP
+
+config HDLCPP_MAX_ADDRESSES
+	int "Addresses Link keeps sequence numbers for"
+	default 8
+	range 1 256
+	help
+	  Every address is its own data link connection, with its own
+	  sequence numbers (4 bytes each). When more addresses are used,
+	  duplicates of the least recently added one are not detected.
+
+config HDLCPP_BLOCKING
+	bool "Blocking read()/write() (Hdlcpp::Hdlcpp)"
+	help
+	  The blocking wrapper, for a reader thread and writer threads. It
+	  uses std::function, a k_mutex and k_msleep(). Code running on a
+	  work queue uses the core (Decoder, Link) instead.
+
+endif # HDLCPP
