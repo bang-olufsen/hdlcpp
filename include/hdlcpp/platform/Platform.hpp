@@ -22,10 +22,27 @@
 
 #pragma once
 
-// Settings of hdlcpp, included by Hdlcpp.hpp. Settings are compile definitions.
+// Settings and platform hooks of hdlcpp, included by Hdlcpp.hpp. Settings are compile
+// definitions.
 
-// The default number of addresses a Link keeps sequence numbers for: the
+// The default number of addresses a Link (and Blocking) keeps sequence numbers for: the
 // MaxAddresses template argument overrides it per instance
 #ifndef HDLCPP_MAX_ADDRESSES
 #define HDLCPP_MAX_ADDRESSES 8
+#endif
+
+// Set to 0 to leave out the Blocking wrapper, and with it std::function and the platform
+// hooks
+#ifndef HDLCPP_BLOCKING
+#define HDLCPP_BLOCKING 1
+#endif
+
+// The blocking wrapper needs Hdlcpp::Mutex (with lock()/unlock()) and Hdlcpp::sleepMilliseconds().
+// A platform without std::mutex or std::this_thread can provide its own in HdlcppConfig.hpp.
+#if HDLCPP_BLOCKING
+#if __has_include(<HdlcppConfig.hpp>)
+#include <HdlcppConfig.hpp>
+#else
+#include <hdlcpp/platform/Std.hpp>
+#endif
 #endif
