@@ -10,8 +10,7 @@ target_include_directories(${PROJECT_NAME}
 
 install(TARGETS ${PROJECT_NAME} EXPORT ${PROJECT_NAME})
 
-install(FILES include/Hdlcpp.hpp
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/hdlcpp)
+install(DIRECTORY include/hdlcpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
 install(EXPORT ${PROJECT_NAME}
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME}

@@ -24,10 +24,12 @@
 
 // hdlcpp: HDLC framing for embedded communication.
 //
-// Hdlcpp::Hdlcpp is non-blocking. Frames are encoded and written through a chunk buffer, and an
-// I-frame that isn't acknowledged is Lost: the caller sends it again with resend().
+// - Hdlcpp::Hdlcpp (this header): non-blocking. Frames are encoded and written through a chunk
+//   buffer, and an I-frame that isn't acknowledged is Lost: the caller sends it again with resend().
+// - Hdlcpp::Blocking (opt in: #include <hdlcpp/Blocking.hpp>): read()/write() on top of it, for a
+//   reader thread and writer threads. write() retransmits on its own.
 //
-// encode() and Decoder, which it is built on, can also be used on their own.
+// encode() and Decoder, which both are built on, can also be used on their own.
 
 #include <algorithm>
 #include <array>
@@ -53,7 +55,7 @@ enum class Event : uint8_t {
     Overflow, // A frame with a payload larger than the read buffer was dropped
 };
 
-//! @brief Compile-time settings of an Hdlcpp, passed as its template argument:
+//! @brief Compile-time settings of an Hdlcpp or Blocking, passed as its template argument:
 //!
 //!     constexpr Hdlcpp::Config config { .addresses = Hdlcpp::addresses(0x01, 0x02), .retries = 1 };
 //!     Hdlcpp::Hdlcpp<config> hdlcpp { readBuffer, chunk };
