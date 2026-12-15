@@ -646,3 +646,618 @@ TEST_CASE("link buffered", "[core][buffered]")
     }
 }
 
+class HdlcppFixture {
+    static constexpr uint16_t bufferSize = 64;
+
+public:
+    HdlcppFixture()
+    {
+        hdlcpp = std::make_shared<Hdlcpp::Blocking<>>(
+            [this](std::span<uint8_t> buffer) { return transportRead(buffer); },
+            [this](std::span<const uint8_t> buffer) { return transportWrite(buffer); },
+            hdlcppReadBuffer,
+            hdlcppWriteBuffer,
+            1 // Use a 1 ms timeout to speed up tests
+        );
+
+        // For testing only execute a single iteration instead of blocking
+        hdlcpp->close();
+    }
+
+    int transportRead(std::span<uint8_t> buffer)
+    {
+        const auto size { std::min(buffer.size(), readBuffer.size()) };
+        std::memcpy(buffer.data(), readBuffer.data(), size);
+        readBuffer.erase(readBuffer.begin(), readBuffer.begin() + size);
+        return static_cast<int>(size);
+    }
+
+    int transportWrite(std::span<const uint8_t> buffer)
+    {
+        writeBuffer.assign(buffer.begin(), buffer.end());
+        return static_cast<int>(writeBuffer.size());
+    }
+
+    std::shared_ptr<Hdlcpp::Blocking<>> hdlcpp;
+    std::array<uint8_t, bufferSize> hdlcppReadBuffer {};
+    std::array<uint8_t, Hdlcpp::encodedSizeMax(bufferSize)> hdlcppWriteBuffer {};
+    std::vector<uint8_t> readBuffer;
+    std::vector<uint8_t> writeBuffer;
+    uint8_t dataBuffer[10];
+};
+
+TEST_CASE_METHOD(HdlcppFixture, "hdlcpp", "[blocking]")
+{
+    SECTION("Write with invalid input")
+    {
+        CHECK(hdlcpp->write(Hdlcpp::AddressBroadcast, { dataBuffer, 0 }) == -EINVAL);
+        CHECK(hdlcpp->write(Hdlcpp::AddressBroadcast, {}) == -EINVAL);
+        CHECK(hdlcpp->writeUnnumbered(Hdlcpp::AddressBroadcast, {}) == -EINVAL);
+    }
+
+    SECTION("Write without an ACK times out after the retries")
+    {
+        CHECK(hdlcpp->write(Hdlcpp::AddressBroadcast, { &frameData_seq1[3], 1 }) == -ETIME);
+        CHECK(writeBuffer == bytes(frameData_seq1));
+    }
+
+    SECTION("Write/read with escaped data")
+    {
+        for (const uint8_t value : { Hdlcpp::FlagSequence, Hdlcpp::ControlEscape }) {
+            hdlcpp->writeUnnumbered(Hdlcpp::AddressBroadcast, { &value, 1 });
+            CHECK(writeBuffer.size() == (sizeof(frameUnnumbered) + 1));
+
+            readBuffer = writeBuffer;
+            CHECK(hdlcpp->read(dataBuffer).size == 1);
+            CHECK(dataBuffer[0] == value);
+        }
+    }
+
+    SECTION("Read with invalid input")
+    {
+        CHECK(hdlcpp->read({ dataBuffer, 0 }).size == -EINVAL);
+
+        readBuffer = bytes(frameDataInvalid);
+        CHECK(hdlcpp->read(dataBuffer).size == -EIO);
+        CHECK(writeBuffer == bytes(frameNack_seq1));
+    }
+
+    SECTION("Read into a buffer smaller than the payload")
+    {
+        readBuffer = bytes(frameData_seq1);
+        CHECK(hdlcpp->read({ dataBuffer, 0 }).size == -EINVAL);
+        const uint8_t data[4] {};
+        readBuffer = encoded({ 0x01, Hdlcpp::FrameType::UnnumberedInformation, 0, data });
+        CHECK(hdlcpp->read({ dataBuffer, 2 }).size == -EMSGSIZE);
+    }
+
+    SECTION("Read of duplicate frames, 2nd discarded but ACKed")
+    {
+        readBuffer = bytes(frameData_seq1);
+        CHECK(hdlcpp->read(dataBuffer).size == 1);
+        CHECK(dataBuffer[0] == frameData_seq1[3]);
+        CHECK(writeBuffer == bytes(frameAck_seq2));
+
+        writeBuffer.clear();
+        readBuffer = bytes(frameData_seq1);
+        CHECK(hdlcpp->read(dataBuffer).size == 0);
+        CHECK(writeBuffer == bytes(frameAck_seq2));
+    }
+
+    SECTION("Read of a frame in two chunks")
+    {
+        readBuffer.assign(frameData_seq1, frameData_seq1 + 3);
+        CHECK(hdlcpp->read(dataBuffer).size == -ENOMSG);
+        CHECK(writeBuffer.empty());
+
+        readBuffer.assign(frameData_seq1 + 3, frameData_seq1 + sizeof(frameData_seq1));
+        CHECK(hdlcpp->read(dataBuffer).size == 1);
+        CHECK(writeBuffer == bytes(frameAck_seq2));
+    }
+
+    SECTION("Read of a complete and a partial frame")
+    {
+        readBuffer = bytes(frameData_seq1);
+        readBuffer.insert(readBuffer.end(), frameData_seq2, frameData_seq2 + 3);
+        CHECK(hdlcpp->read(dataBuffer).size == 1);
+        CHECK(writeBuffer == bytes(frameAck_seq2));
+
+        readBuffer.assign(frameData_seq2 + 3, frameData_seq2 + sizeof(frameData_seq2));
+        CHECK(hdlcpp->read(dataBuffer).size == 1);
+        CHECK(writeBuffer == bytes(frameAck_seq3));
+    }
+
+    SECTION("Read of two complete frames in one transport read")
+    {
+        readBuffer = bytes(frameData_seq1);
+        readBuffer.insert(readBuffer.end(), frameData_seq2, frameData_seq2 + sizeof(frameData_seq2));
+        CHECK(hdlcpp->read(dataBuffer).size == 1);
+        CHECK(readBuffer.empty());
+        CHECK(hdlcpp->read(dataBuffer).size == 1);
+        CHECK(writeBuffer == bytes(frameAck_seq3));
+    }
+
+    SECTION("UI frames are not ACKed")
+    {
+        readBuffer = bytes(frameUnnumbered);
+        CHECK(hdlcpp->read(dataBuffer).size == 1);
+        CHECK(writeBuffer.empty());
+        CHECK(hdlcpp->writeUnnumbered(Hdlcpp::AddressBroadcast, { &frameUnnumbered[3], 1 }) == 1);
+        CHECK(writeBuffer == bytes(frameUnnumbered));
+    }
+
+    SECTION("Lockup scenario")
+    {
+        // Frames captured from lockup scenario
+        const uint8_t frame1[] = { 0x7e, 0xff, 0x12, 0x12, 0x00, 0x00, 0xaf, 0x7e };
+        const uint8_t frame2[] = { 0x7e, 0xff, 0x14, 0x4a, 0x07, 0x0a, 0x7e, 0xff, 0x14 };
+        const uint8_t frame3[] = { 0x4a, 0x07, 0x0a, 0x01, 0x00, 0x10, 0x01, 0x20, 0x64, 0xca, 0x51, 0x7e };
+        const uint8_t frame4[] = { 0x7e, 0xff, 0x16 };
+        const uint8_t frame5[] = { 0x4a, 0x07, 0x0a, 0x01, 0x00, 0x10, 0x01, 0x20, 0x64, 0x84 };
+        const uint8_t frame6[] = { 0x09, 0x7e };
+        const uint8_t frame7[] = { 0x7e, 0xff, 0x21, 0x0c, 0xc0, 0x7e };
+
+        readBuffer = bytes(frame1);
+        CHECK(hdlcpp->read(dataBuffer).size == 2);
+        readBuffer = bytes(frame2);
+        CHECK(hdlcpp->read(dataBuffer).size == -EIO);
+        readBuffer = bytes(frame3);
+        CHECK(hdlcpp->read(dataBuffer).size == 9);
+        readBuffer = bytes(frame4);
+        CHECK(hdlcpp->read(dataBuffer).size == -ENOMSG);
+        readBuffer = bytes(frame5);
+        CHECK(hdlcpp->read(dataBuffer).size == -ENOMSG);
+        readBuffer = bytes(frame6);
+        CHECK(hdlcpp->read(dataBuffer).size == 9);
+        readBuffer = bytes(frame7);
+        CHECK(hdlcpp->read(dataBuffer).size == 0);
+        // Check that the initial frame can still be decoded successfully
+        readBuffer = bytes(frame1);
+        CHECK(hdlcpp->read(dataBuffer).size == 2);
+    }
+}
+
+TEST_CASE("hdlcpp transport and buffer errors", "[blocking]")
+{
+    std::vector<int> readResults;
+    std::vector<uint8_t> readData;
+    int writeResult { 0 };
+    std::vector<std::vector<uint8_t>> written;
+
+    std::array<uint8_t, 4> readBuffer {};
+    std::array<uint8_t, Hdlcpp::encodedSizeMax(2)> writeBuffer {};
+    Hdlcpp::Blocking<> hdlcpp {
+        [&](std::span<uint8_t> buffer) {
+            const auto result { readResults.empty() ? 0 : readResults.front() };
+            if (!readResults.empty())
+                readResults.erase(readResults.begin());
+            if (result > 0)
+                std::copy_n(readData.begin(), result, buffer.begin());
+            return result;
+        },
+        [&](std::span<const uint8_t> buffer) {
+            written.emplace_back(buffer.begin(), buffer.end());
+            return writeResult == 0 ? static_cast<int>(buffer.size()) : writeResult;
+        },
+        readBuffer,
+        writeBuffer,
+        1,
+        2,
+    };
+    hdlcpp.close();
+    uint8_t data[8] {};
+
+    SECTION("Transport read errors and end of stream are returned")
+    {
+        readResults = { -EIO };
+        CHECK(hdlcpp.read(data).size == -EIO);
+        readResults = { 0 };
+        CHECK(hdlcpp.read(data).size == 0);
+    }
+
+    SECTION("A payload larger than the read buffer is dropped")
+    {
+        readData = encoded({ 0x01, Hdlcpp::FrameType::Information, 1, { data, 5 } });
+        readResults = { static_cast<int>(readData.size()) };
+        CHECK(hdlcpp.read(data).size == -EMSGSIZE);
+        CHECK(written.empty()); // Not ACKed: it was not received
+    }
+
+    SECTION("An ACK while not writing is ignored")
+    {
+        readData = bytes(frameAck_seq2);
+        readResults = { static_cast<int>(readData.size()) };
+        CHECK(hdlcpp.read(data).size == 0);
+    }
+
+    SECTION("Unsupported frames are ignored")
+    {
+        // SABM (U-frame) and RNR (S-frame): RNR is taken as a NACK, so it is ignored when idle too
+        for (const uint8_t control : { 0x2f, 0x05 }) {
+            readData = { Hdlcpp::FlagSequence, 0x01, control };
+            uint16_t fcs { 0xffff };
+            fcs = Hdlcpp::Detail::fcs16(Hdlcpp::Detail::fcs16(fcs, 0x01), control) ^ 0xffff;
+            readData.insert(readData.end(), { static_cast<uint8_t>(fcs), static_cast<uint8_t>(fcs >> 8), Hdlcpp::FlagSequence });
+            readResults = { static_cast<int>(readData.size()) };
+            CHECK(hdlcpp.read(data).size == 0);
+            CHECK(written.empty());
+        }
+    }
+
+    SECTION("Writes too large for the write buffer")
+    {
+        // Fits encodedSizeMax(2) unless escaped
+        std::fill_n(data, 6, Hdlcpp::FlagSequence);
+        CHECK(hdlcpp.write(0x01, { data, 6 }) == -EMSGSIZE);
+        CHECK(hdlcpp.writeUnnumbered(0x01, { data, 6 }) == -EMSGSIZE);
+        CHECK(written.empty());
+        // The failed write left nothing outstanding
+        CHECK(hdlcpp.writeUnnumbered(0x01, { data, 2 }) == 2);
+    }
+
+    SECTION("Transport write errors are returned without retries")
+    {
+        writeResult = -EIO;
+        CHECK(hdlcpp.write(0x01, { data, 1 }) == -EIO);
+        CHECK(written.size() == 1);
+        CHECK(hdlcpp.writeUnnumbered(0x01, { data, 1 }) == -EIO);
+        writeResult = -1;
+        CHECK(hdlcpp.write(0x01, { data, 1 }) == -1);
+    }
+
+    SECTION("Without an ACK, write retries with the same frame")
+    {
+        CHECK(hdlcpp.write(0x01, { data, 1 }) == -ETIME);
+        REQUIRE(written.size() == 3);
+        CHECK(written[0] == written[1]);
+        CHECK(written[1] == written[2]);
+
+        // The next write uses the next sequence number
+        CHECK(hdlcpp.write(0x01, { data, 1 }) == -ETIME);
+        CHECK(written[3] != written[0]);
+    }
+}
+
+TEST_CASE("hdlcpp without write timeout", "[blocking]")
+{
+    std::vector<std::vector<uint8_t>> written;
+    std::array<uint8_t, 4> readBuffer {};
+    std::array<uint8_t, Hdlcpp::encodedSizeMax(4)> writeBuffer {};
+    const auto hdlcpp { std::make_unique<Hdlcpp::Blocking<>>(
+        [](std::span<uint8_t>) { return 0; },
+        [&](std::span<const uint8_t> buffer) {
+            written.emplace_back(buffer.begin(), buffer.end());
+            return static_cast<int>(buffer.size());
+        },
+        readBuffer, writeBuffer, 0, 3) };
+
+    const uint8_t data { 0x55 };
+    CHECK(hdlcpp->write(Hdlcpp::AddressBroadcast, { &data, 1 }) == 1);
+    CHECK(written == std::vector<std::vector<uint8_t>> { bytes(frameData_seq1) });
+}
+
+namespace {
+
+// One direction of a byte stream between two threads, optionally corrupting bytes
+class Pipe {
+public:
+    int read(std::span<uint8_t> buffer)
+    {
+        std::unique_lock lock(m_mutex);
+        m_condition.wait(lock, [this] { return !m_data.empty() || m_closed; });
+        if (m_data.empty())
+            return 0;
+
+        const auto size { std::min(buffer.size(), m_data.size()) };
+        std::copy_n(m_data.begin(), size, buffer.begin());
+        m_data.erase(m_data.begin(), m_data.begin() + static_cast<ptrdiff_t>(size));
+        return static_cast<int>(size);
+    }
+
+    int write(std::span<const uint8_t> buffer)
+    {
+        {
+            std::lock_guard lock(m_mutex);
+            for (auto byte : buffer) {
+                if (m_corruption && m_distribution(m_random) < m_corruption)
+                    byte ^= 0x01;
+                m_data.push_back(byte);
+            }
+        }
+        m_condition.notify_all();
+        return static_cast<int>(buffer.size());
+    }
+
+    void close()
+    {
+        {
+            std::lock_guard lock(m_mutex);
+            m_closed = true;
+        }
+        m_condition.notify_all();
+    }
+
+    void corrupt(double probability)
+    {
+        m_corruption = probability;
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_condition;
+    std::vector<uint8_t> m_data;
+    bool m_closed { false };
+    double m_corruption { 0 };
+    std::mt19937 m_random { 42 };
+    std::uniform_real_distribution<double> m_distribution { 0, 1 };
+};
+
+// A Hdlcpp instance with its own reader thread, collecting what it receives
+class Station {
+public:
+    Station(Pipe& in, Pipe& out, uint16_t writeTimeout, uint8_t writeRetries)
+        : m_hdlcpp(
+              [&in](std::span<uint8_t> buffer) { return in.read(buffer); },
+              [&out](std::span<const uint8_t> buffer) { return out.write(buffer); },
+              m_readBuffer, m_writeBuffer, writeTimeout, writeRetries)
+        , m_reader([this] { readLoop(); })
+    {
+    }
+
+    ~Station()
+    {
+        stop();
+    }
+
+    // Closes the reader: call after closing the input pipe
+    void stop()
+    {
+        if (m_reader.joinable()) {
+            m_stopping = true;
+            m_hdlcpp.close();
+            m_reader.join();
+        }
+    }
+
+    Hdlcpp::Blocking<>& hdlcpp()
+    {
+        return m_hdlcpp;
+    }
+
+    std::map<Hdlcpp::Address, std::vector<std::vector<uint8_t>>> received()
+    {
+        std::lock_guard lock(m_mutex);
+        return m_received;
+    }
+
+private:
+    void readLoop()
+    {
+        std::array<uint8_t, 16> buffer {};
+        for (;;) {
+            const auto response { m_hdlcpp.read(buffer) };
+            if (response.size > 0) {
+                std::lock_guard lock(m_mutex);
+                m_received[response.address].emplace_back(buffer.begin(), buffer.begin() + response.size);
+            } else if ((response.size == 0) && m_stopping) {
+                // The input pipe is closed (or a duplicate came in after the last write)
+                return;
+            }
+        }
+    }
+
+    std::array<uint8_t, 16> m_readBuffer {};
+    std::array<uint8_t, Hdlcpp::encodedSizeMax(16)> m_writeBuffer {};
+    Hdlcpp::Blocking<> m_hdlcpp;
+    std::mutex m_mutex;
+    std::map<Hdlcpp::Address, std::vector<std::vector<uint8_t>>> m_received;
+    std::atomic<bool> m_stopping { false };
+    std::thread m_reader;
+};
+
+std::vector<uint8_t> message(uint8_t writer, uint16_t index)
+{
+    return { writer, static_cast<uint8_t>(index >> 8), static_cast<uint8_t>(index) };
+}
+
+} // namespace
+
+TEST_CASE("hdlcpp between two threads", "[blocking][threads]")
+{
+    Pipe aToB, bToA;
+    auto a { std::make_unique<Station>(bToA, aToB, 200, 3) };
+    auto b { std::make_unique<Station>(aToB, bToA, 200, 3) };
+
+    const auto stop = [&] {
+        aToB.close();
+        bToA.close();
+        a->stop();
+        b->stop();
+    };
+
+    SECTION("I-frames and UI frames in both directions")
+    {
+        for (uint8_t i = 1; i <= 5; i++) {
+            CHECK(a->hdlcpp().write(0x01, { &i, 1 }) == 1);
+            CHECK(b->hdlcpp().writeUnnumbered(0x02, { &i, 1 }) == 1);
+        }
+        stop();
+
+        CHECK(b->received()[0x01] == std::vector<std::vector<uint8_t>> { { 1 }, { 2 }, { 3 }, { 4 }, { 5 } });
+        CHECK(a->received()[0x02] == std::vector<std::vector<uint8_t>> { { 1 }, { 2 }, { 3 }, { 4 }, { 5 } });
+    }
+
+    SECTION("Concurrent writers on both sides, one address each")
+    {
+        constexpr uint8_t writers { 4 };
+        constexpr uint16_t messages { 50 };
+        std::vector<std::thread> threads;
+        std::atomic<int> failures { 0 };
+
+        for (uint8_t writer = 0; writer < writers; writer++) {
+            threads.emplace_back([&, writer] {
+                auto& station { (writer % 2) ? *b : *a };
+                for (uint16_t i = 0; i < messages; i++) {
+                    const auto data { message(writer, i) };
+                    // Mix I-frames and UI frames: both share the write buffer
+                    const auto result { (i % 5 == 0) ? station.hdlcpp().writeUnnumbered(writer, data) : station.hdlcpp().write(writer, data) };
+                    if (result != static_cast<int>(data.size()))
+                        failures++;
+                }
+            });
+        }
+        for (auto& thread : threads)
+            thread.join();
+        stop();
+
+        CHECK(failures == 0);
+        for (uint8_t writer = 0; writer < writers; writer++) {
+            auto received { ((writer % 2) ? a : b)->received()[writer] };
+            REQUIRE(received.size() == messages);
+            for (uint16_t i = 0; i < messages; i++)
+                CHECK(received[i] == message(writer, i));
+        }
+    }
+
+    SECTION("Writers to the same address are serialized")
+    {
+        // Catch isn't thread safe: count in the threads, check here
+        std::vector<std::thread> threads;
+        std::atomic<int> failures { 0 };
+        for (uint8_t writer = 0; writer < 3; writer++) {
+            threads.emplace_back([&, writer] {
+                for (uint16_t i = 0; i < 20; i++)
+                    if (a->hdlcpp().write(0x01, message(writer, i)) != 3)
+                        failures++;
+            });
+        }
+        for (auto& thread : threads)
+            thread.join();
+        stop();
+
+        CHECK(failures == 0);
+
+        // No frame was taken as a duplicate of another writer's frame
+        const auto received { b->received()[0x01] };
+        CHECK(received.size() == 60);
+        for (uint8_t writer = 0; writer < 3; writer++) {
+            uint16_t next { 0 };
+            for (const auto& data : received) {
+                if (data[0] != writer)
+                    continue;
+                CHECK(data == message(writer, next));
+                next++;
+            }
+            CHECK(next == 20);
+        }
+    }
+}
+
+TEST_CASE("hdlcpp over a corrupting link", "[blocking][threads]")
+{
+    // Corrupted data, ACK and NACK frames make the writer retransmit, and corrupted ACKs make the
+    // receiver get duplicates: every message must still arrive once and in order
+    Pipe aToB, bToA;
+    aToB.corrupt(0.01);
+    bToA.corrupt(0.01);
+    auto a { std::make_unique<Station>(bToA, aToB, 20, 50) };
+    auto b { std::make_unique<Station>(aToB, bToA, 20, 50) };
+
+    constexpr uint16_t messages { 200 };
+    std::vector<std::vector<uint8_t>> sent;
+    std::thread reverse([&] {
+        for (uint16_t i = 0; i < messages / 4; i++)
+            b->hdlcpp().write(0x02, message(2, i));
+    });
+    for (uint16_t i = 0; i < messages; i++) {
+        const auto data { message(1, i) };
+        if (a->hdlcpp().write(0x01, data) == static_cast<int>(data.size()))
+            sent.push_back(data);
+    }
+    reverse.join();
+
+    aToB.close();
+    bToA.close();
+    a->stop();
+    b->stop();
+
+    // A write only fails if every retry was lost: the frame may still have arrived
+    const auto received { b->received()[0x01] };
+    CHECK(sent.size() > messages * 9 / 10);
+    CHECK(received.size() >= sent.size());
+    auto it { received.begin() };
+    for (const auto& data : sent) {
+        it = std::find(it, received.end(), data);
+        CHECK(it != received.end());
+    }
+    for (size_t i = 1; i < received.size(); i++)
+        CHECK(received[i - 1] < received[i]);
+}
+
+TEST_CASE("hdlcpp with a scripted peer", "[blocking][threads]")
+{
+    // The peer answers every I-frame with the given S-frames, so the writer sees exactly them
+    Pipe toPeer, fromPeer;
+    std::vector<Hdlcpp::Frame> answers;
+    std::vector<std::vector<uint8_t>> frames;
+    std::mutex mutex;
+
+    std::array<uint8_t, 16> readBuffer {};
+    std::array<uint8_t, Hdlcpp::encodedSizeMax(16)> writeBuffer {};
+    Hdlcpp::Blocking<> hdlcpp {
+        [&](std::span<uint8_t> buffer) { return fromPeer.read(buffer); },
+        [&](std::span<const uint8_t> buffer) {
+            std::lock_guard lock(mutex);
+            frames.emplace_back(buffer.begin(), buffer.end());
+            if (!answers.empty()) {
+                fromPeer.write(encoded(answers.front()));
+                answers.erase(answers.begin());
+            }
+            return static_cast<int>(buffer.size());
+        },
+        readBuffer,
+        writeBuffer,
+        500,
+        2,
+    };
+    std::thread reader([&] {
+        std::array<uint8_t, 16> buffer {};
+        while (hdlcpp.read(buffer).size != 0) { }
+    });
+
+    const uint8_t data { 0x55 };
+    const auto answer = [](Hdlcpp::FrameType type, uint8_t sequenceNumber, Hdlcpp::Address address = 0x01) {
+        return Hdlcpp::Frame { address, type, sequenceNumber, {} };
+    };
+
+    SECTION("A NACK makes the writer retransmit at once")
+    {
+        answers = { answer(Hdlcpp::FrameType::Reject, 1), answer(Hdlcpp::FrameType::ReceiveReady, 2) };
+        const auto start { std::chrono::steady_clock::now() };
+        CHECK(hdlcpp.write(0x01, { &data, 1 }) == 1);
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(250));
+        CHECK(frames.size() == 2);
+    }
+
+    SECTION("ACKs of another frame or address don't complete a write")
+    {
+        answers = {
+            answer(Hdlcpp::FrameType::ReceiveReady, 1), // N(R) of the previous frame
+            answer(Hdlcpp::FrameType::ReceiveReady, 2, 0x02), // Another address
+            answer(Hdlcpp::FrameType::ReceiveReady, 2),
+        };
+        CHECK(hdlcpp.write(0x01, { &data, 1 }) == 1);
+        CHECK(frames.size() == 3);
+    }
+
+    SECTION("NACKs on every try fail the write")
+    {
+        answers = std::vector(3, answer(Hdlcpp::FrameType::Reject, 1));
+        CHECK(hdlcpp.write(0x01, { &data, 1 }) == -ETIME);
+        CHECK(frames.size() == 3);
+    }
+
+    fromPeer.close();
+    hdlcpp.close();
+    reader.join();
+}

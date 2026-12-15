@@ -22,12 +22,13 @@
 
 #pragma once
 
-// Two ways to use hdlcpp, sharing encode(), Decoder and Frame:
+// Three ways to use hdlcpp, sharing encode(), Decoder and Frame:
 //
 // - Link<Mode::Chunked>: non-blocking, no write buffer. Frames are encoded through a small chunk,
 //   so an I-frame that isn't acknowledged is Lost: it can't be retransmitted.
 // - Link<Mode::Buffered>: non-blocking, with a write buffer. The outstanding I-frame is kept and
 //   retransmitted after a NACK or timeout.
+// - Blocking: read()/write() on top of Link<Mode::Buffered>, for a reader thread and writer threads.
 //
 // A Link does no I/O, takes no locks, doesn't allocate and doesn't block: it runs in one context
 // (e.g. a work queue) and the caller owns all buffers.
@@ -40,3 +41,7 @@
 #include <hdlcpp/core/Encode.hpp>
 #include <hdlcpp/core/Frame.hpp>
 #include <hdlcpp/core/Link.hpp>
+
+#if HDLCPP_BLOCKING
+#include <hdlcpp/blocking/Blocking.hpp>
+#endif
