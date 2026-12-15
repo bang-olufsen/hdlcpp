@@ -8,6 +8,7 @@
 #include <memory>
 #include <random>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -267,173 +268,381 @@ TEST_CASE("decode", "[core]")
     }
 }
 
-TEST_CASE("link", "[core]")
+namespace {
+
+using ChunkedLink = Hdlcpp::Link<Hdlcpp::Mode::Chunked>;
+using BufferedLink = Hdlcpp::Link<Hdlcpp::Mode::Buffered>;
+
+std::vector<uint8_t> joined(const Writes& writes)
 {
-    Hdlcpp::Link link;
-    Writes writes;
+    std::vector<uint8_t> result;
+    for (const auto& part : writes.frames)
+        result.insert(result.end(), part.begin(), part.end());
+    return result;
+}
+
+Hdlcpp::Frame ack(Hdlcpp::Address address, uint8_t sequenceNumber)
+{
+    return { address, Hdlcpp::FrameType::ReceiveReady, sequenceNumber, {} };
+}
+
+Hdlcpp::Frame nack(Hdlcpp::Address address, uint8_t sequenceNumber)
+{
+    return { address, Hdlcpp::FrameType::Reject, sequenceNumber, {} };
+}
+
+const uint8_t s_data { 0x55 };
+
+Hdlcpp::Frame information(Hdlcpp::Address address, uint8_t sequenceNumber)
+{
+    return { address, Hdlcpp::FrameType::Information, sequenceNumber, { &s_data, 1 } };
+}
+
+} // namespace
+
+TEST_CASE("link template arguments", "[core]")
+{
+    static_assert(ChunkedLink::MaxAddresses == HDLCPP_MAX_ADDRESSES);
+    static_assert(BufferedLink::MaxAddresses == HDLCPP_MAX_ADDRESSES);
+    static_assert(Hdlcpp::Link<Hdlcpp::Mode::Buffered, 1>::MaxAddresses == 1);
+    static_assert(ChunkedLink::mode == Hdlcpp::Mode::Chunked);
+    static_assert(BufferedLink::mode == Hdlcpp::Mode::Buffered);
+    // Another address count is another type: a mismatch is a compile or link error
+    static_assert(!std::is_same_v<BufferedLink, Hdlcpp::Link<Hdlcpp::Mode::Buffered, HDLCPP_MAX_ADDRESSES + 1>>);
+    static_assert(sizeof(Hdlcpp::Link<Hdlcpp::Mode::Chunked, 1>) < sizeof(Hdlcpp::Link<Hdlcpp::Mode::Chunked, 16>));
+}
+
+// What both modes share: ACKs/NACKs of received frames, duplicates and sequence numbers
+TEST_CASE("link receiving", "[core]")
+{
     std::array<uint8_t, 16> buffer {};
-    const uint8_t data { 0x55 };
+    BufferedLink link { buffer };
+    Writes writes;
 
     const auto receive = [&](const Hdlcpp::Frame& frame) {
         return link.receive(Hdlcpp::DecodeResult::Complete, frame, writes);
     };
-    const auto ack = [](Hdlcpp::Address address, uint8_t sequenceNumber) {
-        return Hdlcpp::Frame { address, Hdlcpp::FrameType::ReceiveReady, sequenceNumber, {} };
-    };
-    const auto information = [&data](Hdlcpp::Address address, uint8_t sequenceNumber) {
-        return Hdlcpp::Frame { address, Hdlcpp::FrameType::Information, sequenceNumber, { &data, 1 } };
-    };
+    using Event = BufferedLink::Event;
 
     SECTION("I-frames are ACKed, retransmissions are ACKed again but not delivered")
     {
-        CHECK(receive(information(Hdlcpp::AddressBroadcast, 1)) == Hdlcpp::Link::Event::Data);
+        CHECK(receive(information(Hdlcpp::AddressBroadcast, 1)) == Event::Data);
         CHECK(writes.frames.back() == bytes(frameAck_seq2));
-        CHECK(receive(information(Hdlcpp::AddressBroadcast, 1)) == Hdlcpp::Link::Event::Duplicate);
+        CHECK(receive(information(Hdlcpp::AddressBroadcast, 1)) == Event::Duplicate);
         CHECK(writes.frames.back() == bytes(frameAck_seq2));
-        CHECK(receive(information(Hdlcpp::AddressBroadcast, 2)) == Hdlcpp::Link::Event::Data);
+        CHECK(receive(information(Hdlcpp::AddressBroadcast, 2)) == Event::Data);
         CHECK(writes.frames.back() == bytes(frameAck_seq3));
     }
 
     SECTION("Sequence numbers are per address")
     {
         // As sent by the Linux FEP driver: every address counts on its own
-        CHECK(receive(information(0x01, 1)) == Hdlcpp::Link::Event::Data);
-        CHECK(receive(information(0x10, 1)) == Hdlcpp::Link::Event::Data);
-        CHECK(receive(information(0x01, 1)) == Hdlcpp::Link::Event::Duplicate);
+        CHECK(receive(information(0x01, 1)) == Event::Data);
+        CHECK(receive(information(0x10, 1)) == Event::Data);
+        CHECK(receive(information(0x01, 1)) == Event::Duplicate);
 
-        CHECK(link.encodeInformation(0x01, { &data, 1 }, buffer) > 0);
-        CHECK(link.encodeInformation(0x10, { &data, 1 }, buffer) > 0);
+        CHECK(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        link.release();
+        CHECK(link.send(0x10, { &s_data, 1 }, writes) > 0);
         DecodeAll decode;
-        decode.push({ buffer.begin(), buffer.end() });
+        decode.push(writes.frames.back());
         CHECK(decode.frames.back().sequenceNumber == 1);
     }
 
     SECTION("Only the ACK of the outstanding frame from its address counts")
     {
-        REQUIRE(link.encodeInformation(Hdlcpp::AddressBroadcast, { &data, 1 }, buffer) == sizeof(frameData_seq1));
-        CHECK(std::memcmp(buffer.data(), frameData_seq1, sizeof(frameData_seq1)) == 0);
+        REQUIRE(link.send(Hdlcpp::AddressBroadcast, { &s_data, 1 }, writes) == sizeof(frameData_seq1));
+        CHECK(writes.frames.back() == bytes(frameData_seq1));
         CHECK(link.outstanding());
 
-        CHECK(receive(ack(Hdlcpp::AddressBroadcast, 1)) == Hdlcpp::Link::Event::None);
-        CHECK(receive(ack(0x01, 2)) == Hdlcpp::Link::Event::None);
+        CHECK(receive(ack(Hdlcpp::AddressBroadcast, 1)) == Event::None);
+        CHECK(receive(ack(0x01, 2)) == Event::None);
         CHECK(link.outstanding());
-        CHECK(receive(ack(Hdlcpp::AddressBroadcast, 2)) == Hdlcpp::Link::Event::Acknowledged);
+        CHECK(receive(ack(Hdlcpp::AddressBroadcast, 2)) == Event::Acknowledged);
         CHECK_FALSE(link.outstanding());
-        CHECK(receive(ack(Hdlcpp::AddressBroadcast, 2)) == Hdlcpp::Link::Event::None);
+        CHECK(receive(ack(Hdlcpp::AddressBroadcast, 2)) == Event::None);
     }
 
-    SECTION("NACK of the outstanding frame")
+    SECTION("A NACK of nothing outstanding is ignored")
     {
-        CHECK(receive({ Hdlcpp::AddressBroadcast, Hdlcpp::FrameType::Reject, 1, {} }) == Hdlcpp::Link::Event::None);
-        REQUIRE(link.encodeInformation(Hdlcpp::AddressBroadcast, { &data, 1 }, buffer) > 0);
-        CHECK(receive({ Hdlcpp::AddressBroadcast, Hdlcpp::FrameType::Reject, 5, {} }) == Hdlcpp::Link::Event::Rejected);
-        CHECK(link.outstanding());
+        CHECK(receive(nack(Hdlcpp::AddressBroadcast, 1)) == Event::None);
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        writes.frames.clear();
+        CHECK(receive(nack(0x02, 1)) == Event::None);
+        CHECK(writes.frames.empty());
     }
 
     SECTION("Invalid I-frames are NACKed, invalid UI frames are not")
     {
-        CHECK(link.receive(Hdlcpp::DecodeResult::Invalid, information(Hdlcpp::AddressBroadcast, 1), writes) == Hdlcpp::Link::Event::None);
+        CHECK(link.receive(Hdlcpp::DecodeResult::Invalid, information(Hdlcpp::AddressBroadcast, 1), writes) == Event::None);
         CHECK(writes.frames.back() == bytes(frameNack_seq1));
 
         writes.frames.clear();
         const Hdlcpp::Frame ui { Hdlcpp::AddressBroadcast, Hdlcpp::FrameType::UnnumberedInformation, 0, {} };
-        CHECK(link.receive(Hdlcpp::DecodeResult::Invalid, ui, writes) == Hdlcpp::Link::Event::None);
+        CHECK(link.receive(Hdlcpp::DecodeResult::Invalid, ui, writes) == Event::None);
         CHECK(writes.frames.empty());
     }
 
     SECTION("Overflowed and unsupported frames are ignored")
     {
-        CHECK(link.receive(Hdlcpp::DecodeResult::Overflow, information(0x01, 1), writes) == Hdlcpp::Link::Event::None);
-        CHECK(link.receive(Hdlcpp::DecodeResult::Incomplete, information(0x01, 1), writes) == Hdlcpp::Link::Event::None);
-        CHECK(receive({ 0x01, Hdlcpp::FrameType::Unknown, 0, {} }) == Hdlcpp::Link::Event::None);
+        CHECK(link.receive(Hdlcpp::DecodeResult::Overflow, information(0x01, 1), writes) == Event::None);
+        CHECK(link.receive(Hdlcpp::DecodeResult::Incomplete, information(0x01, 1), writes) == Event::None);
+        CHECK(receive({ 0x01, Hdlcpp::FrameType::Unknown, 0, {} }) == Event::None);
         CHECK(writes.frames.empty());
         // Not received, so not a duplicate
-        CHECK(receive(information(0x01, 1)) == Hdlcpp::Link::Event::Data);
+        CHECK(receive(information(0x01, 1)) == Event::Data);
     }
 
     SECTION("UI frames are delivered without ACK or duplicate check")
     {
-        const Hdlcpp::Frame ui { Hdlcpp::AddressBroadcast, Hdlcpp::FrameType::UnnumberedInformation, 0, { &data, 1 } };
-        CHECK(receive(ui) == Hdlcpp::Link::Event::Data);
-        CHECK(receive(ui) == Hdlcpp::Link::Event::Data);
+        const Hdlcpp::Frame ui { Hdlcpp::AddressBroadcast, Hdlcpp::FrameType::UnnumberedInformation, 0, { &s_data, 1 } };
+        CHECK(receive(ui) == Event::Data);
+        CHECK(receive(ui) == Event::Data);
         CHECK(writes.frames.empty());
-        CHECK(link.encodeUnnumbered(Hdlcpp::AddressBroadcast, { &data, 1 }, buffer) == sizeof(frameUnnumbered));
-        CHECK_FALSE(link.outstanding());
-    }
-
-    SECTION("Streamed I-frames can't be retransmitted: a NACK loses them")
-    {
-        std::array<uint8_t, 4> chunk {};
-        Writes streamed;
-        REQUIRE(link.streamInformation(Hdlcpp::AddressBroadcast, { &data, 1 }, chunk, streamed) == sizeof(frameData_seq1));
-        std::vector<uint8_t> bytes;
-        for (const auto& part : streamed.frames)
-            bytes.insert(bytes.end(), part.begin(), part.end());
-        CHECK(bytes == ::bytes(frameData_seq1));
-        CHECK(link.outstanding());
-
-        CHECK(receive({ Hdlcpp::AddressBroadcast, Hdlcpp::FrameType::Reject, 1, {} }) == Hdlcpp::Link::Event::Lost);
-        CHECK_FALSE(link.outstanding());
-        CHECK(receive(ack(Hdlcpp::AddressBroadcast, 2)) == Hdlcpp::Link::Event::None);
-
-        // The next one is ACKed as usual
-        REQUIRE(link.streamInformation(Hdlcpp::AddressBroadcast, { &data, 1 }, chunk, streamed) > 0);
-        CHECK(receive(ack(Hdlcpp::AddressBroadcast, 3)) == Hdlcpp::Link::Event::Acknowledged);
-
-        // A buffer-encoded frame after it can be retransmitted again
-        REQUIRE(link.encodeInformation(Hdlcpp::AddressBroadcast, { &data, 1 }, buffer) > 0);
-        CHECK(receive({ Hdlcpp::AddressBroadcast, Hdlcpp::FrameType::Reject, 3, {} }) == Hdlcpp::Link::Event::Rejected);
-    }
-
-    SECTION("A failed stream uses no sequence number")
-    {
-        std::array<uint8_t, 4> chunk {};
-        const auto failing = [](std::span<const uint8_t>) { return -EIO; };
-        CHECK(link.streamInformation(0x01, { &data, 1 }, chunk, failing) == -EIO);
-        CHECK_FALSE(link.outstanding());
-        CHECK(link.streamInformation(0x01, {}, chunk, failing) == -EINVAL);
-
-        Writes streamed;
-        REQUIRE(link.streamInformation(0x01, { &data, 1 }, chunk, streamed) > 0);
-        DecodeAll decode;
-        for (const auto& part : streamed.frames)
-            decode.push(part);
-        CHECK(decode.frames.back().sequenceNumber == 1);
-    }
-
-    SECTION("Streamed UI frames")
-    {
-        std::array<uint8_t, 3> chunk {};
-        Writes streamed;
-        CHECK(Hdlcpp::Link::streamUnnumbered(Hdlcpp::AddressBroadcast, { &data, 1 }, chunk, streamed) == sizeof(frameUnnumbered));
-        std::vector<uint8_t> bytes;
-        for (const auto& part : streamed.frames)
-            bytes.insert(bytes.end(), part.begin(), part.end());
-        CHECK(bytes == ::bytes(frameUnnumbered));
-        CHECK_FALSE(link.outstanding());
-        CHECK(Hdlcpp::Link::streamUnnumbered(Hdlcpp::AddressBroadcast, {}, chunk, streamed) == -EINVAL);
     }
 
     SECTION("More addresses than tracked forget the oldest")
     {
-        constexpr auto max { Hdlcpp::Link::MaxAddresses };
+        constexpr auto max { BufferedLink::MaxAddresses };
         for (Hdlcpp::Address address = 0; address <= max; address++)
-            CHECK(receive(information(address, 1)) == Hdlcpp::Link::Event::Data);
+            CHECK(receive(information(address, 1)) == Event::Data);
 
         // Address 0 was forgotten for address max, the others are still tracked
-        CHECK(receive(information(1, 1)) == Hdlcpp::Link::Event::Duplicate);
-        CHECK(receive(information(max, 1)) == Hdlcpp::Link::Event::Duplicate);
-        CHECK(receive(information(0, 1)) == Hdlcpp::Link::Event::Data);
+        CHECK(receive(information(1, 1)) == Event::Duplicate);
+        CHECK(receive(information(max, 1)) == Event::Duplicate);
+        CHECK(receive(information(0, 1)) == Event::Data);
         // Address 1 is the next one forgotten, for address 0
-        CHECK(receive(information(1, 1)) == Hdlcpp::Link::Event::Data);
+        CHECK(receive(information(1, 1)) == Event::Data);
     }
 
-    SECTION("Empty payloads are refused")
+    SECTION("A single address link")
     {
-        CHECK(link.encodeInformation(0x01, {}, buffer) == -EINVAL);
-        CHECK(link.encodeUnnumbered(0x01, {}, buffer) == -EINVAL);
-        CHECK(link.encodeInformation(0x01, { &data, 1 }, std::span(buffer).first(4)) == -EMSGSIZE);
+        Hdlcpp::Link<Hdlcpp::Mode::Chunked, 1> single { buffer };
+        using SingleEvent = decltype(single)::Event;
+        CHECK(single.receive(Hdlcpp::DecodeResult::Complete, information(0x01, 1), writes) == SingleEvent::Data);
+        CHECK(single.receive(Hdlcpp::DecodeResult::Complete, information(0x01, 1), writes) == SingleEvent::Duplicate);
+        CHECK(single.receive(Hdlcpp::DecodeResult::Complete, information(0x02, 1), writes) == SingleEvent::Data);
+        // Address 0x01 was forgotten
+        CHECK(single.receive(Hdlcpp::DecodeResult::Complete, information(0x01, 1), writes) == SingleEvent::Data);
+    }
+}
+
+TEST_CASE("link chunked", "[core][chunked]")
+{
+    std::array<uint8_t, 4> chunk {};
+    ChunkedLink link { chunk };
+    Writes writes;
+    using Event = ChunkedLink::Event;
+
+    const auto receive = [&](const Hdlcpp::Frame& frame) {
+        return link.receive(Hdlcpp::DecodeResult::Complete, frame, writes);
+    };
+
+    SECTION("I-frames are written chunk by chunk and ACKed")
+    {
+        REQUIRE(link.send(Hdlcpp::AddressBroadcast, { &s_data, 1 }, writes) == sizeof(frameData_seq1));
+        CHECK(writes.frames.size() == 2);
+        CHECK(joined(writes) == bytes(frameData_seq1));
+        CHECK(link.outstanding());
+        CHECK(receive(ack(Hdlcpp::AddressBroadcast, 2)) == Event::Acknowledged);
         CHECK_FALSE(link.outstanding());
+    }
+
+    SECTION("A NACK loses the I-frame: it can't be retransmitted")
+    {
+        REQUIRE(link.send(Hdlcpp::AddressBroadcast, { &s_data, 1 }, writes) > 0);
+        writes.frames.clear();
+        CHECK(receive(nack(Hdlcpp::AddressBroadcast, 1)) == Event::Lost);
+        CHECK(writes.frames.empty());
+        CHECK_FALSE(link.outstanding());
+        CHECK(receive(ack(Hdlcpp::AddressBroadcast, 2)) == Event::None);
+
+        // The next one is ACKed as usual
+        REQUIRE(link.send(Hdlcpp::AddressBroadcast, { &s_data, 1 }, writes) > 0);
+        CHECK(receive(ack(Hdlcpp::AddressBroadcast, 3)) == Event::Acknowledged);
+    }
+
+    SECTION("A timeout loses the I-frame")
+    {
+        CHECK(link.timeout() == Event::None);
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        CHECK(link.timeout() == Event::Lost);
+        CHECK_FALSE(link.outstanding());
+        CHECK(receive(ack(0x01, 2)) == Event::None);
+    }
+
+    SECTION("The next I-frame gives up on the outstanding one")
+    {
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        CHECK(receive(ack(0x01, 2)) == Event::None);
+        CHECK(receive(ack(0x01, 3)) == Event::Acknowledged);
+    }
+
+    SECTION("A failed write uses no sequence number")
+    {
+        const auto failing = [](std::span<const uint8_t>) { return -EIO; };
+        CHECK(link.send(0x01, { &s_data, 1 }, failing) == -EIO);
+        CHECK_FALSE(link.outstanding());
+        CHECK(link.send(0x01, {}, failing) == -EINVAL);
+
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        DecodeAll decode;
+        decode.push(joined(writes));
+        CHECK(decode.frames.back().sequenceNumber == 1);
+    }
+
+    SECTION("UI frames")
+    {
+        CHECK(link.sendUnnumbered(Hdlcpp::AddressBroadcast, { &s_data, 1 }, writes) == sizeof(frameUnnumbered));
+        CHECK(joined(writes) == bytes(frameUnnumbered));
+        CHECK_FALSE(link.outstanding());
+        CHECK(link.sendUnnumbered(Hdlcpp::AddressBroadcast, {}, writes) == -EINVAL);
+
+        // Also while an I-frame is outstanding: the chunk isn't kept
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        CHECK(link.sendUnnumbered(0x01, { &s_data, 1 }, writes) > 0);
+        CHECK(link.outstanding());
+    }
+
+    SECTION("An empty chunk is refused")
+    {
+        ChunkedLink empty { std::span<uint8_t> {} };
+        CHECK(empty.send(0x01, { &s_data, 1 }, writes) == -EINVAL);
+        CHECK(empty.sendUnnumbered(0x01, { &s_data, 1 }, writes) == -EINVAL);
+        CHECK_FALSE(empty.outstanding());
+        CHECK(writes.frames.empty());
+    }
+}
+
+TEST_CASE("link buffered", "[core][buffered]")
+{
+    std::array<uint8_t, Hdlcpp::encodedSizeMax(4)> buffer {};
+    BufferedLink link { buffer, 2 };
+    Writes writes;
+    using Event = BufferedLink::Event;
+
+    const auto receive = [&](const Hdlcpp::Frame& frame) {
+        return link.receive(Hdlcpp::DecodeResult::Complete, frame, writes);
+    };
+
+    SECTION("An I-frame is written whole and ACKed")
+    {
+        REQUIRE(link.send(Hdlcpp::AddressBroadcast, { &s_data, 1 }, writes) == sizeof(frameData_seq1));
+        CHECK(writes.frames == std::vector<std::vector<uint8_t>> { bytes(frameData_seq1) });
+        CHECK(receive(ack(Hdlcpp::AddressBroadcast, 2)) == Event::Acknowledged);
+        CHECK_FALSE(link.outstanding());
+    }
+
+    SECTION("NACKs retransmit the I-frame until the retries are used")
+    {
+        REQUIRE(link.send(Hdlcpp::AddressBroadcast, { &s_data, 1 }, writes) > 0);
+        CHECK(receive(nack(Hdlcpp::AddressBroadcast, 5)) == Event::Retransmitted);
+        CHECK(receive(nack(Hdlcpp::AddressBroadcast, 1)) == Event::Retransmitted);
+        CHECK(writes.frames == std::vector(3, bytes(frameData_seq1)));
+        CHECK(link.outstanding());
+
+        CHECK(receive(nack(Hdlcpp::AddressBroadcast, 1)) == Event::Failed);
+        CHECK(writes.frames.size() == 3);
+        CHECK_FALSE(link.outstanding());
+    }
+
+    SECTION("Timeouts retransmit the I-frame until the retries are used")
+    {
+        CHECK(link.timeout(writes) == Event::None);
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        CHECK(link.timeout(writes) == Event::Retransmitted);
+        CHECK(receive(nack(0x01, 1)) == Event::Retransmitted);
+        CHECK(link.timeout(writes) == Event::Failed);
+        CHECK(writes.frames.size() == 3);
+        CHECK(writes.frames[0] == writes.frames[2]);
+        CHECK(link.timeout(writes) == Event::None);
+    }
+
+    SECTION("The retries start over for every I-frame")
+    {
+        for (uint8_t sequenceNumber = 1; sequenceNumber <= 3; sequenceNumber++) {
+            REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+            CHECK(link.timeout(writes) == Event::Retransmitted);
+            CHECK(link.timeout(writes) == Event::Retransmitted);
+            CHECK(receive(ack(0x01, (sequenceNumber + 1) & 0x7)) == Event::Acknowledged);
+        }
+    }
+
+    SECTION("A retransmission after the ACK is a duplicate for the receiver")
+    {
+        std::array<uint8_t, Hdlcpp::encodedSizeMax(4)> peerBuffer {};
+        BufferedLink peer { peerBuffer };
+        Writes acks;
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        REQUIRE(link.timeout(writes) == Event::Retransmitted);
+
+        DecodeAll decode;
+        decode.push(joined(writes));
+        REQUIRE(decode.frames.size() == 2);
+        CHECK(peer.receive(Hdlcpp::DecodeResult::Complete, decode.frames[0], acks) == Event::Data);
+        CHECK(peer.receive(Hdlcpp::DecodeResult::Complete, decode.frames[1], acks) == Event::Duplicate);
+        CHECK(acks.frames[0] == acks.frames[1]);
+    }
+
+    SECTION("One I-frame at a time: the write buffer holds it")
+    {
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        CHECK(link.send(0x01, { &s_data, 1 }, writes) == -EBUSY);
+        CHECK(link.sendUnnumbered(0x01, { &s_data, 1 }, writes) == -EBUSY);
+        CHECK(writes.frames.size() == 1);
+
+        link.release();
+        CHECK(receive(ack(0x01, 2)) == Event::None);
+        CHECK(link.send(0x01, { &s_data, 1 }, writes) > 0);
+    }
+
+    SECTION("A failed write uses no sequence number")
+    {
+        const auto failing = [](std::span<const uint8_t>) { return -EIO; };
+        CHECK(link.send(0x01, { &s_data, 1 }, failing) == -EIO);
+        CHECK_FALSE(link.outstanding());
+
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        DecodeAll decode;
+        decode.push(writes.frames.back());
+        CHECK(decode.frames.back().sequenceNumber == 1);
+    }
+
+    SECTION("A failed retransmission fails the I-frame")
+    {
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        CHECK(link.timeout([](std::span<const uint8_t>) { return 0; }) == Event::Failed);
+        CHECK_FALSE(link.outstanding());
+    }
+
+    SECTION("Frames larger than the write buffer and empty payloads are refused")
+    {
+        // Fits encodedSizeMax(4) unless escaped
+        std::array<uint8_t, 8> data {};
+        data.fill(Hdlcpp::FlagSequence);
+        CHECK(link.send(0x01, data, writes) == -EMSGSIZE);
+        CHECK(link.sendUnnumbered(0x01, data, writes) == -EMSGSIZE);
+        CHECK(link.send(0x01, {}, writes) == -EINVAL);
+        CHECK(link.sendUnnumbered(0x01, {}, writes) == -EINVAL);
+        CHECK(writes.frames.empty());
+        CHECK_FALSE(link.outstanding());
+    }
+
+    SECTION("UI frames")
+    {
+        CHECK(link.sendUnnumbered(Hdlcpp::AddressBroadcast, { &s_data, 1 }, writes) == sizeof(frameUnnumbered));
+        CHECK(writes.frames == std::vector<std::vector<uint8_t>> { bytes(frameUnnumbered) });
+        CHECK_FALSE(link.outstanding());
+        CHECK(link.sendUnnumbered(Hdlcpp::AddressBroadcast, { &s_data, 1 }, [](std::span<const uint8_t>) { return -EIO; }) == -EIO);
+    }
+
+    SECTION("Without retries the first NACK fails the I-frame")
+    {
+        BufferedLink once { buffer, 0 };
+        REQUIRE(once.send(0x01, { &s_data, 1 }, writes) > 0);
+        CHECK(once.receive(Hdlcpp::DecodeResult::Complete, nack(0x01, 1), writes) == Event::Failed);
+        CHECK(writes.frames.size() == 1);
     }
 }
 
@@ -443,7 +652,7 @@ class HdlcppFixture {
 public:
     HdlcppFixture()
     {
-        hdlcpp = std::make_shared<Hdlcpp::Hdlcpp>(
+        hdlcpp = std::make_shared<Hdlcpp::Blocking<>>(
             [this](std::span<uint8_t> buffer) { return transportRead(buffer); },
             [this](std::span<const uint8_t> buffer) { return transportWrite(buffer); },
             hdlcppReadBuffer,
@@ -469,7 +678,7 @@ public:
         return static_cast<int>(writeBuffer.size());
     }
 
-    std::shared_ptr<Hdlcpp::Hdlcpp> hdlcpp;
+    std::shared_ptr<Hdlcpp::Blocking<>> hdlcpp;
     std::array<uint8_t, bufferSize> hdlcppReadBuffer {};
     std::array<uint8_t, Hdlcpp::encodedSizeMax(bufferSize)> hdlcppWriteBuffer {};
     std::vector<uint8_t> readBuffer;
@@ -617,7 +826,7 @@ TEST_CASE("hdlcpp transport and buffer errors", "[blocking]")
 
     std::array<uint8_t, 4> readBuffer {};
     std::array<uint8_t, Hdlcpp::encodedSizeMax(2)> writeBuffer {};
-    Hdlcpp::Hdlcpp hdlcpp {
+    Hdlcpp::Blocking<> hdlcpp {
         [&](std::span<uint8_t> buffer) {
             const auto result { readResults.empty() ? 0 : readResults.front() };
             if (!readResults.empty())
@@ -714,7 +923,7 @@ TEST_CASE("hdlcpp without write timeout", "[blocking]")
     std::vector<std::vector<uint8_t>> written;
     std::array<uint8_t, 4> readBuffer {};
     std::array<uint8_t, Hdlcpp::encodedSizeMax(4)> writeBuffer {};
-    const auto hdlcpp { std::make_unique<Hdlcpp::Hdlcpp>(
+    const auto hdlcpp { std::make_unique<Hdlcpp::Blocking<>>(
         [](std::span<uint8_t>) { return 0; },
         [&](std::span<const uint8_t> buffer) {
             written.emplace_back(buffer.begin(), buffer.end());
@@ -810,7 +1019,7 @@ public:
         }
     }
 
-    Hdlcpp::Hdlcpp& hdlcpp()
+    Hdlcpp::Blocking<>& hdlcpp()
     {
         return m_hdlcpp;
     }
@@ -839,7 +1048,7 @@ private:
 
     std::array<uint8_t, 16> m_readBuffer {};
     std::array<uint8_t, Hdlcpp::encodedSizeMax(16)> m_writeBuffer {};
-    Hdlcpp::Hdlcpp m_hdlcpp;
+    Hdlcpp::Blocking<> m_hdlcpp;
     std::mutex m_mutex;
     std::map<Hdlcpp::Address, std::vector<std::vector<uint8_t>>> m_received;
     std::atomic<bool> m_stopping { false };
@@ -995,7 +1204,7 @@ TEST_CASE("hdlcpp with a scripted peer", "[blocking][threads]")
 
     std::array<uint8_t, 16> readBuffer {};
     std::array<uint8_t, Hdlcpp::encodedSizeMax(16)> writeBuffer {};
-    Hdlcpp::Hdlcpp hdlcpp {
+    Hdlcpp::Blocking<> hdlcpp {
         [&](std::span<uint8_t> buffer) { return fromPeer.read(buffer); },
         [&](std::span<const uint8_t> buffer) {
             std::lock_guard lock(mutex);

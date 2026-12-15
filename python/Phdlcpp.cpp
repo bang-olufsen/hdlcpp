@@ -9,7 +9,7 @@ using Pybind11Write = std::function<int(pybind11::bytes)>;
 
 namespace {
 
-// Owns the buffers Hdlcpp works on, so they live as long as the instance
+// Owns the buffers Hdlcpp::Blocking works on, so they live as long as the instance
 struct Buffers {
     explicit Buffers(size_t bufferSize)
         : readBuffer(bufferSize)
@@ -21,11 +21,11 @@ struct Buffers {
     std::vector<uint8_t> writeBuffer;
 };
 
-class PythonHdlcpp : private Buffers, public Hdlcpp::Hdlcpp {
+class PythonHdlcpp : private Buffers, public Hdlcpp::Blocking<> {
 public:
     PythonHdlcpp(Pybind11Read read, Pybind11Write write, size_t bufferSize, uint16_t writeTimeout, uint8_t writeRetries)
         : Buffers(bufferSize)
-        , Hdlcpp::Hdlcpp(
+        , Hdlcpp::Blocking<>(
               [read](std::span<uint8_t> buffer) {
                   // Read a single byte as the python serial read will wait for all bytes to be present
                   buffer[0] = static_cast<uint8_t>(read(1));

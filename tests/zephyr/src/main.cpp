@@ -15,7 +15,7 @@ namespace {
 constexpr uint8_t s_payload[] { 0x55, Hdlcpp::FlagSequence, Hdlcpp::ControlEscape };
 
 struct Writes {
-    std::array<uint8_t, Hdlcpp::SupervisoryFrameSizeMax> frame {};
+    std::array<uint8_t, Hdlcpp::encodedSizeMax(sizeof(s_payload))> frame {};
     size_t size { 0 };
     size_t count { 0 };
 
@@ -34,7 +34,8 @@ ZTEST_SUITE(hdlcpp, nullptr, nullptr, nullptr, nullptr, nullptr);
 
 ZTEST(hdlcpp, test_config)
 {
-    zassert_equal(Hdlcpp::Link::MaxAddresses, CONFIG_HDLCPP_MAX_ADDRESSES);
+    zassert_equal(Hdlcpp::Link<Hdlcpp::Mode::Chunked>::MaxAddresses, CONFIG_HDLCPP_MAX_ADDRESSES);
+    zassert_equal((Hdlcpp::Link<Hdlcpp::Mode::Buffered, 1>::MaxAddresses), 1);
 }
 
 ZTEST(hdlcpp, test_round_trip_every_address)
@@ -57,22 +58,31 @@ ZTEST(hdlcpp, test_round_trip_every_address)
     }
 }
 
-ZTEST(hdlcpp, test_link_ack_and_duplicates)
+ZTEST(hdlcpp, test_chunked_to_buffered)
 {
-    Hdlcpp::Link sender;
-    Hdlcpp::Link receiver;
-    Writes acks;
-    std::array<uint8_t, Hdlcpp::encodedSizeMax(sizeof(s_payload))> encoded {};
-    std::array<uint8_t, sizeof(s_payload)> decoded {};
-    Hdlcpp::Decoder decoder { decoded };
+    // A chunked sender (e.g. an MCU) and a buffered receiver: delivered once, ACKed twice
+    std::array<uint8_t, 4> chunk {};
+    std::array<uint8_t, Hdlcpp::encodedSizeMax(sizeof(s_payload))> writeBuffer {};
+    Hdlcpp::Link<Hdlcpp::Mode::Chunked> sender { chunk };
+    Hdlcpp::Link<Hdlcpp::Mode::Buffered> receiver { writeBuffer };
+    using SenderEvent = decltype(sender)::Event;
+    using ReceiverEvent = decltype(receiver)::Event;
 
-    const auto size { sender.encodeInformation(0x01, s_payload, encoded) };
-    zassert_true(size > 0);
+    std::array<uint8_t, Hdlcpp::encodedSizeMax(sizeof(s_payload))> encoded {};
+    size_t encodedSize { 0 };
+    const auto collect = [&](std::span<const uint8_t> data) {
+        std::copy(data.begin(), data.end(), encoded.begin() + encodedSize);
+        encodedSize += data.size();
+        return static_cast<int>(data.size());
+    };
+    zassert_true(sender.send(0x01, s_payload, collect) > 0);
     zassert_true(sender.outstanding());
 
-    // Received twice, e.g. after a lost ACK: delivered once, ACKed twice
-    for (const auto expected : { Hdlcpp::Link::Event::Data, Hdlcpp::Link::Event::Duplicate }) {
-        const auto [consumed, result] { decoder.push(std::span<const uint8_t>(encoded).first(static_cast<size_t>(size))) };
+    std::array<uint8_t, sizeof(s_payload)> decoded {};
+    Hdlcpp::Decoder decoder { decoded };
+    Writes acks;
+    for (const auto expected : { ReceiverEvent::Data, ReceiverEvent::Duplicate }) {
+        const auto [consumed, result] { decoder.push(std::span<const uint8_t>(encoded).first(encodedSize)) };
         zassert_equal(receiver.receive(result, decoder.frame(), acks), expected);
     }
     zassert_equal(acks.count, 2);
@@ -80,9 +90,23 @@ ZTEST(hdlcpp, test_link_ack_and_duplicates)
     Hdlcpp::Decoder ackDecoder { decoded };
     const auto [consumed, result] { ackDecoder.push(std::span<const uint8_t>(acks.frame).first(acks.size)) };
     Writes none;
-    zassert_equal(sender.receive(result, ackDecoder.frame(), none), Hdlcpp::Link::Event::Acknowledged);
+    zassert_equal(sender.receive(result, ackDecoder.frame(), none), SenderEvent::Acknowledged);
     zassert_false(sender.outstanding());
     zassert_equal(none.count, 0);
+}
+
+ZTEST(hdlcpp, test_buffered_retransmits)
+{
+    std::array<uint8_t, Hdlcpp::encodedSizeMax(sizeof(s_payload))> writeBuffer {};
+    Hdlcpp::Link<Hdlcpp::Mode::Buffered> link { writeBuffer, 1 };
+    using Event = decltype(link)::Event;
+    Writes writes;
+
+    zassert_true(link.send(0x01, s_payload, writes) > 0);
+    zassert_equal(link.timeout(writes), Event::Retransmitted);
+    zassert_equal(link.timeout(writes), Event::Failed);
+    zassert_equal(writes.count, 2);
+    zassert_false(link.outstanding());
 }
 
 #if HDLCPP_BLOCKING
@@ -94,7 +118,7 @@ ZTEST(hdlcpp, test_blocking_unnumbered)
     static std::array<uint8_t, sizeof(s_payload)> readBuffer {};
     static std::array<uint8_t, Hdlcpp::encodedSizeMax(sizeof(s_payload))> writeBuffer {};
 
-    Hdlcpp::Hdlcpp hdlcpp {
+    Hdlcpp::Blocking<> hdlcpp {
         [](std::span<uint8_t> buffer) {
             const auto size { std::min(buffer.size(), loopbackSize) };
             std::copy_n(loopback.begin(), size, buffer.begin());
