@@ -18,7 +18,7 @@ Hdlcpp has two layers:
 std::array<uint8_t, MaxPayload> frameBuffer;
 std::array<uint8_t, Hdlcpp::encodedSizeMax(MaxPayload)> writeBuffer;
 Hdlcpp::Decoder decoder { frameBuffer };
-Hdlcpp::Link<> link;
+Hdlcpp::Link link;
 
 void onReceived(std::span<const uint8_t> data)
 {
@@ -28,10 +28,10 @@ void onReceived(std::span<const uint8_t> data)
 
         const auto& frame { decoder.frame() };
         switch (link.receive(result, frame, uartWrite)) {
-        case Hdlcpp::Link<>::Event::Data:
+        case Hdlcpp::Link::Event::Data:
             handle(frame.address, frame.payload); // Valid until the next push()
             break;
-        case Hdlcpp::Link<>::Event::Rejected:
+        case Hdlcpp::Link::Event::Rejected:
             // Retransmit the outstanding frame (still in writeBuffer)
             break;
         default:
@@ -69,7 +69,7 @@ A python binding made using [pybind11](https://github.com/pybind/pybind11) can b
 
 The supported frames are DATA (I-frame with Poll bit), ACK (S-frame Receive Ready), NACK (S-frame Reject) and UI (unnumbered information, RFC 1662). All DATA frames are acknowledged or negative acknowledged; UI frames are not, for links where the transport confirms delivery. The Address and Control fields use the 8-bit format, so the highest sequence number is 7. The FCS field is 16-bit.
 
-Sequence numbers are kept per address: every address is its own data link connection (as in the Linux FEP driver). A DATA frame with the same sequence number as the last one from its address is a retransmission: it is ACKed again but not delivered. An ACK only completes a write when it comes from the address written to, with the next sequence number. `Link` tracks a fixed number of addresses (8 by default, a template parameter).
+Sequence numbers are kept per address: every address is its own data link connection (as in the Linux FEP driver). A DATA frame with the same sequence number as the last one from its address is a retransmission: it is ACKed again but not delivered. An ACK only completes a write when it comes from the address written to, with the next sequence number. `Link` tracks a fixed number of addresses: 8 by default, set `HDLCPP_MAX_ADDRESSES` to change it.
 
 Acknowledge of frame | Negative acknowledge of frame | Acknowledge of frame lost
 --- | --- | ---

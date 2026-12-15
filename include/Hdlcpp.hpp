@@ -59,6 +59,11 @@ inline void sleepMilliseconds(uint16_t milliseconds)
 } // namespace Hdlcpp
 #endif
 
+// The number of addresses Link keeps sequence numbers for
+#ifndef HDLCPP_MAX_ADDRESSES
+#define HDLCPP_MAX_ADDRESSES 8
+#endif
+
 namespace Hdlcpp {
 
 using Address = uint8_t;
@@ -266,31 +271,23 @@ public:
 
         m_fcs = Detail::fcs16(m_fcs, value);
 
-        switch (m_state) {
-        case State::Hunt:
-            break;
-        case State::Address:
+        if (m_state == State::Address) {
             m_frame.address = value;
             m_state = State::Control;
-            break;
-        case State::Control:
+        } else if (m_state == State::Control) {
             m_control = value;
             m_state = State::Data;
-            break;
-        case State::Data:
+        } else if (m_heldCount == m_held.size()) {
             // The last two bytes are the FCS: hold them back, so they never reach the payload
-            if (m_heldCount == m_held.size()) {
-                if (m_size < m_buffer.size())
-                    m_buffer[m_size] = m_held[0];
-                else
-                    m_overflow = true;
-                m_size++;
-                m_held[0] = m_held[1];
-                m_held[1] = value;
-            } else {
-                m_held[m_heldCount++] = value;
-            }
-            break;
+            if (m_size < m_buffer.size())
+                m_buffer[m_size] = m_held[0];
+            else
+                m_overflow = true;
+            m_size++;
+            m_held[0] = m_held[1];
+            m_held[1] = value;
+        } else {
+            m_held[m_heldCount++] = value;
         }
 
         return DecodeResult::Incomplete;
@@ -385,11 +382,11 @@ private:
 //! Sequence numbers are kept per address, as the Linux FEP driver does: every address is its own
 //! data link connection. Not thread safe: use it from one context.
 //!
-//! @tparam MaxAddresses The number of addresses tracked. When more addresses are used, the least
-//! recently added one is forgotten: its next frame can't be detected as a duplicate.
-template <size_t MaxAddresses = 8>
+//! It tracks HDLCPP_MAX_ADDRESSES addresses (default 8, 4 bytes each). When more addresses are
+//! used, the least recently added one is forgotten: its next frame can't be detected as a duplicate.
 class Link {
 public:
+    static constexpr size_t MaxAddresses { HDLCPP_MAX_ADDRESSES };
     static_assert(MaxAddresses > 0);
 
     enum class Event : uint8_t {
@@ -695,7 +692,7 @@ public:
             {
                 std::lock_guard lock(m_mutex);
                 if (!m_writing) {
-                    const auto size { Link<>::encodeUnnumbered(address, buffer, m_writeBuffer) };
+                    const auto size { Link::encodeUnnumbered(address, buffer, m_writeBuffer) };
                     if (size < 0)
                         return size;
                     const auto written { m_transportWrite(std::span<const uint8_t>(m_writeBuffer).first(static_cast<size_t>(size))) };
@@ -713,7 +710,7 @@ public:
     }
 
 protected:
-    using Event = Link<>::Event;
+    using Event = Link::Event;
 
     Event receive(DecodeResult result, const Frame& frame)
     {
@@ -745,7 +742,7 @@ protected:
     TransportRead m_transportRead;
     TransportWrite m_transportWrite;
     Decoder m_decoder;
-    Link<> m_link;
+    Link m_link;
     std::span<uint8_t> m_writeBuffer;
     std::array<uint8_t, ReadChunkSize> m_readChunk {};
     std::span<const uint8_t> m_pending {};
