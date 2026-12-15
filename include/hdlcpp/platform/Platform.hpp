@@ -23,7 +23,7 @@
 #pragma once
 
 // Settings and platform hooks of hdlcpp, included by Hdlcpp.hpp. Settings are compile
-// definitions.
+// definitions; the Zephyr module sets them from Kconfig (CONFIG_HDLCPP_*).
 
 // The default number of addresses a Link (and Blocking) keeps sequence numbers for: the
 // MaxAddresses template argument overrides it per instance
@@ -32,7 +32,7 @@
 #endif
 
 // Set to 0 to leave out the Blocking wrapper, and with it std::function and the platform
-// hooks
+// hooks (the Zephyr module does so unless CONFIG_HDLCPP_BLOCKING)
 #ifndef HDLCPP_BLOCKING
 #define HDLCPP_BLOCKING 1
 #endif
@@ -42,6 +42,8 @@
 #if HDLCPP_BLOCKING
 #if __has_include(<HdlcppConfig.hpp>)
 #include <HdlcppConfig.hpp>
+#elif defined(__ZEPHYR__)
+#include <hdlcpp/platform/Zephyr.hpp>
 #else
 #include <hdlcpp/platform/Std.hpp>
 #endif

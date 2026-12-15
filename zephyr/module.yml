@@ -1,0 +1,6 @@
+name: hdlcpp
+build:
+  cmake: zephyr
+  kconfig: zephyr/Kconfig
+tests:
+  - tests/zephyr
