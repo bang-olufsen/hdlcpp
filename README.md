@@ -10,6 +10,20 @@ Hdlcpp has two layers:
 * The core: `encode()`, `Decoder` and `Link`. It does no I/O, takes no locks, doesn't allocate or block, and works on buffers the caller owns. Use it from one context, e.g. an RTOS work queue.
 * `Hdlcpp::Hdlcpp`: a blocking `read()`/`write()` on top of the core, for a reader thread and writer threads (e.g. on Linux).
 
+```mermaid
+flowchart LR
+    rx[Transport RX] -- bytes --> decoder[Decoder]
+    decoder -- "DecodeResult, Frame" --> link[Link]
+    link -- "Event::Data" --> app[Application]
+    link -- "ACK / NACK" --> tx[Transport TX]
+    app -- payload --> link
+    link -- "encodeInformation()" --> tx
+    subgraph blocking ["Hdlcpp: blocking read / write"]
+        decoder
+        link
+    end
+```
+
 ### Core
 
 `Decoder` is a state machine fed one byte (or a span) at a time, e.g. from a UART ISR ring buffer. It unescapes into its buffer, which only has to hold the largest payload. `Link` keeps the sequence numbers, sends the ACKs/NACKs through the given write function and tells which frames to deliver.
@@ -89,9 +103,106 @@ The supported frames are DATA (I-frame with Poll bit), ACK (S-frame Receive Read
 
 Sequence numbers are kept per address: every address is its own data link connection (as in the Linux FEP driver). A DATA frame with the same sequence number as the last one from its address is a retransmission: it is ACKed again but not delivered. An ACK only completes a write when it comes from the address written to, with the next sequence number. `Link` tracks a fixed number of addresses: 8 by default, set `HDLCPP_MAX_ADDRESSES` to change it.
 
-Acknowledge of frame | Negative acknowledge of frame | Acknowledge of frame lost
---- | --- | ---
-![](https://bang-olufsen.gravizo.com/svg?%3B%0A%40startuml%3B%0Ahide%20footbox%3B%0AA%20-%3E%20B:%20DATA%20[sequence%20number%20=%201]%3B%0AB%20-%3E%20A:%20DATA%20[sequence%20number%20=%204]%3B%0AB%20-%3E%20A:%20ACK%20[sequence%20number%20=%202]%3B%0AA%20-%3E%20B:%20ACK%20[sequence%20number%20=%205]%3B%0A%40enduml) | ![](https://bang-olufsen.gravizo.com/svg?%3B%0A%40startuml%3B%0Ahide%20footbox%3B%0AA%20-%3E%20B:%20DATA%20[sequence%20number%20=%201]%3B%0AB%20-%3E%20A:%20NACK%20[sequence%20number%20=%201]%3B%0AA%20-%3E%20B:%20DATA%20[sequence%20number%20=%201]%3B%0A%40enduml) | ![](https://bang-olufsen.gravizo.com/svg?%3B%0A%40startuml%3B%0Ahide%20footbox%3B%0AA%20-%3E%20B:%20DATA%20[sequence%20number%20=%201]%3B%0AB%20-%3Ex%20A:%20ACK%20[sequence%20number%20=%202]%3B%0A...%20Timeout%20...%3B%0AA%20-%3E%20B:%20DATA%20[sequence%20number%20=%201]%3B%0A%40enduml)
+### Frame
+
+Flag | Address | Control | Payload | FCS | Flag
+--- | --- | --- | --- | --- | ---
+`0x7e` | 1 byte | 1 byte | 0..n bytes | 2 bytes | `0x7e`
+
+Address, control, payload and FCS are escaped: `0x7e` and `0x7d` are sent as `0x7d` followed by the byte XOR `0x20`.
+
+Control | Frame
+--- | ---
+`0b 0001 SSS0` | DATA (I-frame, N(S) `SSS`, Poll bit set)
+`0b RRR0 0001` | ACK (S-frame Receive Ready, N(R) `RRR`)
+`0b RRR0 1001` | NACK (S-frame Reject, N(R) `RRR`)
+`0b 0000 0011` | UI (U-frame, unnumbered information)
+
+### Decoder
+
+The decoder is a state machine fed one byte at a time. It keeps no raw (escaped) data: it unescapes into the payload buffer and holds the last two bytes back as the FCS.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Hunt
+    Hunt --> Address: flag
+    Address --> Address: flag (empty frame, skipped)
+    Address --> Control: byte
+    Control --> Data: byte
+    Data --> Data: byte (payload, FCS held back)
+    Data --> Address: flag / Complete, Invalid or Overflow
+    Control --> Address: flag / Invalid (too short)
+    Address --> Hunt: reset()
+    Control --> Hunt: reset()
+    Data --> Hunt: reset()
+```
+
+`0x7d` sets an escape flag for the next byte; `0x7d` followed by a flag aborts the frame (Invalid).
+
+### Acknowledgement
+
+DATA frames are acknowledged with the next sequence number (N(R) = N(S) + 1), and the writer only takes the ACK of its own frame: from the address written to, with that N(R).
+
+```mermaid
+sequenceDiagram
+    participant A
+    participant B
+    A->>B: DATA N(S)=1
+    B->>A: ACK N(R)=2
+    Note over A: write() returns
+```
+
+A corrupted DATA frame is NACKed, and resent at once:
+
+```mermaid
+sequenceDiagram
+    participant A
+    participant B
+    A-xB: DATA N(S)=1 (bad FCS)
+    B->>A: NACK
+    A->>B: DATA N(S)=1
+    B->>A: ACK N(R)=2
+```
+
+A lost ACK makes the writer resend after its timeout. The receiver ACKs the retransmission again, but doesn't deliver it twice:
+
+```mermaid
+sequenceDiagram
+    participant A
+    participant B
+    A->>B: DATA N(S)=1
+    Note over B: delivered
+    B-xA: ACK N(R)=2 (lost)
+    Note over A: timeout
+    A->>B: DATA N(S)=1
+    Note over B: duplicate, not delivered
+    B->>A: ACK N(R)=2
+```
+
+UI frames are neither acknowledged nor checked for duplicates:
+
+```mermaid
+sequenceDiagram
+    participant A
+    participant B
+    A->>B: UI
+    Note over B: delivered
+```
+
+### Sequence numbers per address
+
+Every address is its own data link connection with its own sequence numbers, as the Linux FEP driver numbers them. The same N(S) on two addresses are two frames:
+
+```mermaid
+sequenceDiagram
+    participant Host
+    participant FEP
+    Host->>FEP: DATA address 0x01, N(S)=0
+    FEP->>Host: ACK address 0x01, N(R)=1
+    Host->>FEP: DATA address 0x02, N(S)=0
+    Note over FEP: delivered: not a duplicate of 0x01
+    FEP->>Host: ACK address 0x02, N(R)=1
+```
 
 ## Build and run unit tests
 
