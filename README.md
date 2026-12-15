@@ -3,133 +3,148 @@
 
 Hdlcpp is a header-only C++20 framing protocol optimized for embedded communication. It uses the [HDLC](https://en.wikipedia.org/wiki/High-Level_Data_Link_Control) asynchronous framing format for handling data integrity and retransmissions. Hdlcpp is the successor of the [yahdlc](https://github.com/bang-olufsen/yahdlc) implementation written in C.
 
-## Usage
+* [Choosing a mode](#choosing-a-mode)
+* [`Link<Mode::Chunked>`](#linkmodechunked-no-write-buffer): no write buffer, no retransmission
+* [`Link<Mode::Buffered>`](#linkmodebuffered-retransmission-without-blocking): retransmission without blocking
+* [`Blocking`](#blocking-read-and-write-for-threads): `read()` and `write()` for threads
+* [Concepts](#concepts): receiving, write functions, addresses, stop-and-wait
+* [Zephyr](#zephyr), [Python binding](#python-binding)
+* [Protocol](#protocol): frame format, decoder, acknowledgement
+* [Build and run unit tests](#build-and-run-unit-tests)
 
-Include `<hdlcpp/Hdlcpp.hpp>` only. It includes the parts the configuration needs from `hdlcpp/core/`, `hdlcpp/blocking/` and `hdlcpp/platform/`.
+## Choosing a mode
 
-There are three ways to use hdlcpp. Pick the one that fits the memory and threading of your system:
+Include `<hdlcpp/Hdlcpp.hpp>`, then pick one of three ways to use it:
 
 | | `Link<Mode::Chunked>` | `Link<Mode::Buffered>` | `Blocking` |
 | --- | --- | --- | --- |
-| Blocks | No | No | Yes: `write()` waits for the ACK |
-| Write buffer | No: a small chunk (e.g. 16 bytes) | Yes: the largest encoded frame | Yes: the largest encoded frame |
-| Retransmission | No: an unacknowledged frame is `Lost` | Yes: after a NACK or `timeout()` | Yes: after a NACK or the write timeout |
-| Timeouts | Kept by the caller | Kept by the caller | Kept by `write()` |
-| Threads and locks | None: use it from one context | None: use it from one context | A reader thread, writer threads and a mutex |
-| Typical use | An MCU short of RAM, talking to its host | An MCU work queue or event loop | Linux, or an RTOS with threads to spare |
+| Blocks | No | No | Yes |
+| Memory for sending | A small chunk | The largest encoded frame | The largest encoded frame |
+| Retransmits | No | Yes | Yes |
+| Timeouts kept by | You | You | `write()` |
+| Use it for | An MCU short of RAM | An MCU event loop or work queue | Linux, or an RTOS with threads |
 
-All three share the same frame format, decoder and sequence number handling, so they all talk to each other: e.g. an MCU using `Link<Mode::Chunked>` to a Linux host using `Blocking`.
-
-```mermaid
-flowchart TB
-    subgraph core ["Shared by all three"]
-        frame["Frame, encode()"]
-        decoder["Decoder"]
-        state["Sequence numbers per address,<br/>ACK/NACK, duplicates"]
-    end
-    chunked["Link#60;Mode::Chunked#62;<br/>no write buffer"] --> core
-    buffered["Link#60;Mode::Buffered#62;<br/>write buffer, retransmission"] --> core
-    blocking["Blocking<br/>read() / write() for threads"] --> buffered
-```
-
-### Common to all three
-
-**Receiving.** `Decoder` is a state machine fed one byte, or a span, at a time (e.g. from a UART ISR ring buffer). It unescapes into a buffer you give it, which only has to hold the largest payload. When it ends a frame, `Link::receive()` sends its ACK/NACK through your write function and tells you what the frame was, as an `Event`. Each mode has its own `Event`, holding only what that mode can report.
-
-**Writing.** A `Link` does no I/O itself. Every function that sends something takes a write function, `int(std::span<const uint8_t>)` returning > 0 on success: e.g. a lambda calling your UART driver.
-
-**Addresses.** Every address is its own data link connection with its own sequence numbers. A link keeps them for a fixed number of addresses, the `MaxAddresses` template argument (4 bytes each). It defaults to `HDLCPP_MAX_ADDRESSES` (8, or `CONFIG_HDLCPP_MAX_ADDRESSES` on Zephyr), so most code never spells it out. Set it per instance when a link needs fewer or more, e.g. 1 for a point-to-point UART. A different count is a different type, so name the type you use once:
-
-```cpp
-// e.g. in HostLink.hpp
-using HostLink = Hdlcpp::Link<Hdlcpp::Mode::Chunked, 1>;
-using BusLink = Hdlcpp::Link<Hdlcpp::Mode::Buffered, 16>;
-```
-
-**Stop-and-wait.** One I-frame is outstanding at a time: the next one is sent after the ACK. UI frames (`sendUnnumbered()`, `writeUnnumbered()`) are never acknowledged, for links where the transport confirms delivery.
-
-### `Link<Mode::Chunked>`: no write buffer, no retransmission
-
-Frames are encoded through a small chunk buffer: your write function is called each time it is full, and with the rest at the end. The encoded frame isn't kept, so **an I-frame that isn't acknowledged can't be retransmitted**: a NACK or a `timeout()` reports it `Lost`, and it is up to the application (or the peer) to cope, e.g. by asking again. Use it where RAM is short and frames are larger than you want to buffer twice.
+All three use the same frames, so they can talk to each other: e.g. an MCU using `Link<Mode::Chunked>` and a Linux host using `Blocking`.
 
 ```mermaid
 flowchart LR
-    app[Application] -- "send(address, payload, write)" --> link["Link#60;Chunked#62;"]
-    link -- "encode()" --> chunk["chunk<br/>(e.g. 16 bytes)"]
-    chunk -- "write() each time it is full" --> tx[Transport TX]
-    rx[Transport RX] -- bytes --> decoder[Decoder]
-    decoder -- "DecodeResult, Frame" --> link
-    link -- "ACK / NACK" --> tx
+    chunked["Link#60;Mode::Chunked#62;"] --> core["Decoder, encode(),<br/>sequence numbers"]
+    buffered["Link#60;Mode::Buffered#62;"] --> core
+    blocking["Blocking"] --> buffered
+```
+
+The examples below use a UART: `uartWrite()` writes to it, and returns > 0 on success.
+
+```cpp
+int uartWrite(std::span<const uint8_t> data);
+```
+
+## `Link<Mode::Chunked>`: no write buffer
+
+Frames are encoded through a small chunk buffer, and written chunk by chunk. The frame isn't kept, so **it can't be retransmitted**: when it is NACKed or not ACKed in time, it is `Lost`. Use it where RAM is short and the application can cope with a lost frame, e.g. by asking again.
+
+```cpp
+using Link = Hdlcpp::Link<Hdlcpp::Mode::Chunked>;
+
+std::array<uint8_t, 256> payload;  // Holds a received payload
+std::array<uint8_t, 16> chunk;     // Encoding scratch
+Hdlcpp::Decoder decoder { payload };
+Link link { chunk };
+
+void send(std::span<const uint8_t> data)
+{
+    link.send(0x01, data, uartWrite);
+}
+
+void onReceived(std::span<const uint8_t> bytes)
+{
+    while (!bytes.empty()) {
+        const auto [consumed, result] { decoder.push(bytes) };
+        bytes = bytes.subspan(consumed);
+
+        switch (link.receive(result, decoder.frame(), uartWrite)) {
+        case Link::Event::Data:
+            handle(decoder.frame().payload);
+            break;
+        case Link::Event::Lost:
+            retry(); // The frame was NACKed
+            break;
+        default:
+            break;
+        }
+    }
+}
+```
+
+```mermaid
+flowchart LR
+    app[App] -- "send()" --> link["Link"]
+    link -- "a chunk at a time" --> uart[UART]
+    uart -- "bytes" --> decoder[Decoder]
+    decoder -- "receive()" --> link
     link -- "Event" --> app
 ```
 
-An I-frame is ACKed, or lost on a NACK or timeout:
+An ACKed frame, and a NACKed one:
 
 ```mermaid
 sequenceDiagram
-    participant App
-    participant Link as Link#60;Chunked#62;
-    participant Peer
-    App->>Link: send(payload)
-    Link->>Peer: DATA N(S)=1 (chunk by chunk)
-    Peer->>Link: ACK N(R)=2
-    Link-->>App: Event::Acknowledged
-    App->>Link: send(payload)
-    Link->>Peer: DATA N(S)=2 (chunk by chunk)
-    Peer->>Link: NACK
-    Link-->>App: Event::Lost (not kept, so not resent)
-    App->>Link: send(payload)
-    Link-xPeer: DATA N(S)=3 (lost)
-    Note over App: no ACK in time
-    App->>Link: timeout()
-    Link-->>App: Event::Lost
+    App->>Link: send()
+    Link->>Peer: DATA
+    Peer->>Link: ACK
+    Link-->>App: Acknowledged
 ```
 
-`receive()` returns a `Link<Mode::Chunked>::Event`:
+```mermaid
+sequenceDiagram
+    App->>Link: send()
+    Link->>Peer: DATA
+    Peer->>Link: NACK
+    Link-->>App: Lost
+```
 
-| Event | Meaning |
+To also notice a missing ACK, start a timer after `send()` and call `link.timeout()` when it expires: it returns `Lost` if the frame is still outstanding. Sending the next frame before the ACK gives up on the previous one, so you can also just keep sending.
+
+| `Event` | Meaning |
 | --- | --- |
-| `None` | Nothing for you: an invalid frame (NACKed if it was an I-frame), or an ACK/NACK of nothing outstanding |
-| `Data` | An I-frame (ACKed) or UI frame: `decoder.frame().payload`, valid until the next `push()` |
-| `Duplicate` | A retransmitted I-frame already received: ACKed again, but no data |
-| `Acknowledged` | The outstanding I-frame was ACKed |
-| `Lost` | The outstanding I-frame was NACKed (`receive()`) or not ACKed in time (`timeout()`) |
+| `None` | Nothing for you (e.g. an invalid frame, which is NACKed) |
+| `Data` | A frame with data: `decoder.frame().payload`, valid until the next `push()` |
+| `Duplicate` | A frame received twice: ACKed again, but no data |
+| `Acknowledged` | The sent frame was ACKed |
+| `Lost` | The sent frame was NACKed, or `timeout()` |
 
-Sending the next I-frame before the outstanding one is ACKed gives up on it: a late ACK of it is ignored. So when you don't care whether frames arrive, you can just keep sending and never call `timeout()`.
+## `Link<Mode::Buffered>`: retransmission without blocking
+
+The frame is encoded into a write buffer and kept until it is ACKed. After a NACK, `receive()` sends it again; after a timeout, `timeout()` does. When the retries are used, it is `Failed`. Nothing blocks, so it fits an event loop or work queue: you keep the timer.
 
 ```cpp
-#include <hdlcpp/Hdlcpp.hpp>
+using Link = Hdlcpp::Link<Hdlcpp::Mode::Buffered>;
 
-using HostLink = Hdlcpp::Link<Hdlcpp::Mode::Chunked, 1>;
+std::array<uint8_t, 256> payload;                              // Holds a received payload
+std::array<uint8_t, Hdlcpp::encodedSizeMax(256)> writeBuffer;  // Holds the sent frame
+Hdlcpp::Decoder decoder { payload };
+Link link { writeBuffer, 3 };                                  // 3 retries
 
-constexpr size_t MaxPayload { 256 };
-constexpr Hdlcpp::Address HostAddress { 0x01 };
-
-std::array<uint8_t, MaxPayload> frameBuffer; // Decoded payload
-std::array<uint8_t, 16> chunk;               // Encoding scratch: no write buffer
-Hdlcpp::Decoder decoder { frameBuffer };
-HostLink link { chunk };
-
-int uartWrite(std::span<const uint8_t> data); // Your transport, returns > 0 on success
-
-// From the UART RX work item, with what the ISR put in the ring buffer
-void onReceived(std::span<const uint8_t> data)
+void send(std::span<const uint8_t> data)
 {
-    while (!data.empty()) {
-        const auto [consumed, result] { decoder.push(data) };
-        data = data.subspan(consumed);
+    // -EBUSY until the previous frame is ACKed or Failed
+    if (link.send(0x01, data, uartWrite) > 0)
+        startTimer();
+}
 
-        const auto& frame { decoder.frame() };
-        switch (link.receive(result, frame, uartWrite)) {
-        case HostLink::Event::Data:
-            handle(frame.address, frame.payload); // Valid until the next push()
+void onReceived(std::span<const uint8_t> bytes)
+{
+    while (!bytes.empty()) {
+        const auto [consumed, result] { decoder.push(bytes) };
+        bytes = bytes.subspan(consumed);
+
+        switch (link.receive(result, decoder.frame(), uartWrite)) {
+        case Link::Event::Data:
+            handle(decoder.frame().payload);
             break;
-        case HostLink::Event::Acknowledged:
-            stopTimer();
-            break;
-        case HostLink::Event::Lost:
-            stopTimer();
-            reportLost(); // The frame can't be sent again: e.g. resend the request
+        case Link::Event::Acknowledged:
+        case Link::Event::Failed:
+            stopTimer(); // Done: the next frame can be sent
             break;
         default:
             break;
@@ -137,244 +152,140 @@ void onReceived(std::span<const uint8_t> data)
     }
 }
 
-void send(std::span<const uint8_t> payload)
-{
-    if (link.send(HostAddress, payload, uartWrite) > 0)
-        startTimer(); // Optional: calls onTimer() when no ACK came in time
-}
-
 void onTimer()
 {
-    if (link.timeout() == HostLink::Event::Lost)
-        reportLost();
+    if (link.timeout(uartWrite) == Link::Event::Retransmitted)
+        startTimer();
 }
 ```
-
-### `Link<Mode::Buffered>`: retransmission without blocking
-
-The link encodes an I-frame into a write buffer and keeps it there until it is ACKed. After a NACK, `receive()` writes it again itself; after a timeout, `timeout()` does. Once the given number of retries is used, the frame is `Failed`. Nothing blocks: the link fits an event loop or a work queue, and you keep the timer. While an I-frame is outstanding, `send()` and `sendUnnumbered()` return `-EBUSY`, as the write buffer holds it.
 
 ```mermaid
 flowchart LR
-    app[Application] -- "send(address, payload, write)" --> link["Link#60;Buffered#62;"]
-    link -- "encode()" --> buffer["write buffer<br/>(kept until ACKed)"]
-    buffer -- "write(), again after a NACK or timeout()" --> tx[Transport TX]
-    rx[Transport RX] -- bytes --> decoder[Decoder]
-    decoder -- "DecodeResult, Frame" --> link
-    link -- "ACK / NACK" --> tx
+    app[App] -- "send()" --> link["Link"]
+    link -- "frame, kept" --> uart[UART]
+    uart -- "bytes" --> decoder[Decoder]
+    decoder -- "receive()" --> link
+    timer[Timer] -- "timeout()" --> link
     link -- "Event" --> app
-    timer[Your timer] -- "timeout(write)" --> link
 ```
 
-A NACKed or timed out I-frame is retransmitted, until the retries are used:
+A NACKed frame is sent again, until the retries are used:
 
 ```mermaid
 sequenceDiagram
-    participant App
-    participant Link as Link#60;Buffered#62; (retries = 2)
-    participant Peer
-    App->>Link: send(payload)
-    Link->>Peer: DATA N(S)=1
+    App->>Link: send()
+    Link->>Peer: DATA
     Peer->>Link: NACK
-    Link->>Peer: DATA N(S)=1 (from the write buffer)
-    Link-->>App: Event::Retransmitted
-    Peer-xLink: ACK N(R)=2 (lost)
-    Note over App: no ACK in time
-    App->>Link: timeout(write)
-    Link->>Peer: DATA N(S)=1
-    Link-->>App: Event::Retransmitted
-    Note over Peer: duplicate: ACKed, not delivered twice
-    Peer->>Link: ACK N(R)=2
-    Link-->>App: Event::Acknowledged
+    Link->>Peer: DATA (again)
+    Peer->>Link: ACK
+    Link-->>App: Acknowledged
 ```
 
 ```mermaid
 sequenceDiagram
-    participant App
-    participant Link as Link#60;Buffered#62; (retries = 1)
-    participant Peer
-    App->>Link: send(payload)
-    Link-xPeer: DATA N(S)=1 (lost)
-    App->>Link: timeout(write)
-    Link-xPeer: DATA N(S)=1 (lost)
-    Link-->>App: Event::Retransmitted
-    App->>Link: timeout(write)
-    Link-->>App: Event::Failed (given up)
+    App->>Link: send() (1 retry)
+    Link-xPeer: DATA
+    App->>Link: timeout()
+    Link-xPeer: DATA (again)
+    App->>Link: timeout()
+    Link-->>App: Failed
 ```
 
-`receive()` and `timeout()` return a `Link<Mode::Buffered>::Event`:
-
-| Event | Meaning |
+| `Event` | Meaning |
 | --- | --- |
-| `None` | Nothing for you: an invalid frame (NACKed if it was an I-frame), an ACK/NACK of nothing outstanding, or `timeout()` with nothing outstanding |
-| `Data` | An I-frame (ACKed) or UI frame: `decoder.frame().payload`, valid until the next `push()` |
-| `Duplicate` | A retransmitted I-frame already received: ACKed again, but no data |
-| `Acknowledged` | The outstanding I-frame was ACKed: the next can be sent |
-| `Retransmitted` | The outstanding I-frame was NACKed or timed out, and written again: restart the timer |
-| `Failed` | The outstanding I-frame was NACKed or timed out after the retries (or its retransmission couldn't be written): given up |
+| `None` | Nothing for you (e.g. an invalid frame, which is NACKed) |
+| `Data` | A frame with data: `decoder.frame().payload`, valid until the next `push()` |
+| `Duplicate` | A frame received twice: ACKed again, but no data |
+| `Acknowledged` | The sent frame was ACKed |
+| `Retransmitted` | The sent frame was NACKed or timed out, and sent again: restart the timer |
+| `Failed` | The sent frame was NACKed or timed out after the retries |
+
+## `Blocking`: read() and write() for threads
+
+`Blocking` wraps a `Link<Mode::Buffered>` and a `Decoder` around a transport read and write function. `write()` returns once the frame is ACKed, retransmitting on the way. `read()` returns the next payload, and handles the ACKs that `write()` waits for, so **keep `read()` running in a thread of its own**. Any number of threads can `write()`: they take turns.
 
 ```cpp
-#include <hdlcpp/Hdlcpp.hpp>
+int uartRead(std::span<uint8_t> buffer); // May block
 
-using DeviceLink = Hdlcpp::Link<Hdlcpp::Mode::Buffered>;
+std::array<uint8_t, 256> readBuffer;
+std::array<uint8_t, Hdlcpp::encodedSizeMax(256)> writeBuffer;
+Hdlcpp::Blocking<> hdlcpp { uartRead, uartWrite, readBuffer, writeBuffer };
 
-constexpr size_t MaxPayload { 64 };
-constexpr Hdlcpp::Address DeviceAddress { 0x02 };
-constexpr uint8_t Retries { 3 };
-
-std::array<uint8_t, MaxPayload> frameBuffer;                              // Decoded payload
-std::array<uint8_t, Hdlcpp::encodedSizeMax(MaxPayload)> writeBuffer;      // The outstanding frame
-Hdlcpp::Decoder decoder { frameBuffer };
-DeviceLink link { writeBuffer, Retries };
-
-int uartWrite(std::span<const uint8_t> data); // Your transport, returns > 0 on success
-
-void onEvent(DeviceLink::Event event)
+void readerThread()
 {
-    switch (event) {
-    case DeviceLink::Event::Acknowledged:
-        stopTimer();
-        sendNextQueued(); // The write buffer is free again
-        break;
-    case DeviceLink::Event::Retransmitted:
-        startTimer();
-        break;
-    case DeviceLink::Event::Failed:
-        stopTimer();
-        reportFailed();
-        sendNextQueued();
-        break;
-    default:
-        break;
+    std::array<uint8_t, 256> data;
+    for (;;) {
+        const auto [size, address] { hdlcpp.read(data) };
+        if (size > 0)
+            handle(std::span(data).first(size));
     }
 }
 
-// From the UART RX work item
-void onReceived(std::span<const uint8_t> data)
+void anyThread(std::span<const uint8_t> data)
 {
-    while (!data.empty()) {
-        const auto [consumed, result] { decoder.push(data) };
-        data = data.subspan(consumed);
-
-        const auto& frame { decoder.frame() };
-        const auto event { link.receive(result, frame, uartWrite) };
-        if (event == DeviceLink::Event::Data)
-            handle(frame.address, frame.payload); // Valid until the next push()
-        else
-            onEvent(event);
-    }
-}
-
-// From the timer work item
-void onTimer()
-{
-    onEvent(link.timeout(uartWrite));
-}
-
-int send(std::span<const uint8_t> payload)
-{
-    const auto result { link.send(DeviceAddress, payload, uartWrite) };
-    if (result > 0)
-        startTimer();
-    return result; // -EBUSY while the previous frame is outstanding: queue it
+    if (hdlcpp.write(0x01, data) < 0)
+        error(); // -ETIME: not ACKed
 }
 ```
 
-### `Blocking`: read() and write() for threads
-
-`Hdlcpp::Blocking` wraps a `Link<Mode::Buffered>` and a `Decoder` around a transport read and write function. `write()` sends an I-frame and blocks until it is ACKed, retransmitting after a NACK or the write timeout. `read()` blocks until a frame with data arrives, and on the way handles the ACKs/NACKs the writers wait for. So **`read()` must run continuously in a thread of its own**. Any number of threads can call `write()`: they take turns, one I-frame at a time. A single mutex guards the link and transport writes, and is never held while waiting.
+The write timeout (100 ms) and retries (1) are the last constructor arguments.
 
 ```mermaid
 flowchart LR
-    subgraph writers ["Writer threads"]
-        w1["write()"]
-        w2["writeUnnumbered()"]
-    end
-    subgraph blocking ["Blocking"]
-        link["Link#60;Buffered#62;"]
-        decoder[Decoder]
-        mutex(("mutex"))
-    end
-    reader["Reader thread:<br/>read() in a loop"]
-    w1 -- "send(), then wait for the ACK<br/>(retransmit on timeout)" --> link
-    w2 -- "sendUnnumbered()" --> link
-    link -- "TransportWrite" --> tx[Transport TX]
-    rx[Transport RX] -- "TransportRead (may block)" --> decoder
-    decoder --> link
-    link -- "ACK / NACK / retransmit" --> tx
-    link -- "Acknowledged / Failed" --> w1
-    reader --> decoder
-    decoder -- "payload, address" --> reader
+    writers["Writer threads"] -- "write()" --> blocking["Blocking"]
+    blocking <-->|frames| uart[UART]
+    blocking -- "read()" --> reader["Reader thread"]
 ```
 
-How a write completes:
+The reader thread completes the writes:
 
 ```mermaid
 sequenceDiagram
-    participant Writer as Writer thread
-    participant Reader as Reader thread
+    participant Writer
+    participant Reader
     participant Peer
-    Writer->>Peer: write(): DATA N(S)=1
-    Note over Writer: waits up to writeTimeout ms
-    Peer->>Reader: NACK
-    Reader->>Peer: DATA N(S)=1 (retransmitted by read())
-    Peer->>Reader: ACK N(R)=2
-    Reader-->>Writer: Acknowledged
-    Note over Writer: write() returns the size
-    Peer->>Reader: DATA N(S)=5
-    Reader->>Peer: ACK N(R)=6
-    Note over Reader: read() returns the payload and address
+    Writer->>Peer: write(): DATA
+    Peer->>Reader: ACK
+    Reader-->>Writer: ACKed
+    Note over Writer: write() returns
 ```
 
 | Call | Returns |
 | --- | --- |
-| `write(address, data)` | The size written once ACKed, `-ETIME` when not ACKed after the retries, `-EMSGSIZE` when it doesn't fit the write buffer, `-EINVAL` for no data, or the transport's error |
-| `writeUnnumbered(address, data)` | The size written (UI frames aren't ACKed), or an error as for `write()` |
-| `read(buffer)` | `ReadResponse { size, address }`: the payload size, 0 for a duplicate or end of stream, or an error from the transport. After `close()` it returns after the next frame, also with `-EIO`, `-ENOMSG` or `-EMSGSIZE` |
+| `write(address, data)` | The size once ACKed, or `-ETIME` when not ACKed after the retries |
+| `writeUnnumbered(address, data)` | The size once written: UI frames aren't ACKed |
+| `read(buffer)` | `{ size, address }` of the next payload, 0 for a duplicate, or the transport's error |
+| `close()` | Makes `read()` return after the next frame |
+
+All calls return `-EINVAL` for no data, `-EMSGSIZE` for too much, or the transport's error. `Blocking` needs `Hdlcpp::Mutex` and `Hdlcpp::sleepMilliseconds()`: these are in `hdlcpp/platform/Std.hpp` and `hdlcpp/platform/Zephyr.hpp`, and other platforms can provide their own in `HdlcppConfig.hpp`. Set `HDLCPP_BLOCKING` to 0 to leave `Blocking` out.
+
+## Concepts
+
+### Receiving
+
+`Decoder` is a state machine fed one byte, or a span, at a time (e.g. from a UART ISR ring buffer). Its buffer only has to hold the largest payload. When it ends a frame, pass it to `link.receive()`, which sends the ACK/NACK and returns an `Event`. Each mode has its own `Event`, with only what that mode can report.
+
+### Write functions
+
+A `Link` does no I/O, takes no locks, doesn't allocate and doesn't block: use it from one context, e.g. a work queue. Everything it sends goes through the write function you pass, `int(std::span<const uint8_t>)` returning > 0 on success.
+
+### Addresses
+
+Every address has its own sequence numbers. A link keeps them for `MaxAddresses` addresses (4 bytes each): a template argument, which defaults to `HDLCPP_MAX_ADDRESSES` (8, or `CONFIG_HDLCPP_MAX_ADDRESSES` on Zephyr). Set it when a link needs fewer or more. As a different count is a different type, name your type once:
 
 ```cpp
-#include <hdlcpp/Hdlcpp.hpp>
-
-constexpr size_t MaxPayload { 256 };
-constexpr uint16_t WriteTimeout { 100 }; // ms to wait for an ACK, 0 to not wait
-constexpr uint8_t WriteRetries { 3 };
-
-void run(Serial& serial)
-{
-    std::array<uint8_t, MaxPayload> readBuffer;
-    std::array<uint8_t, Hdlcpp::encodedSizeMax(MaxPayload)> writeBuffer;
-
-    Hdlcpp::Blocking<> hdlcpp {
-        [&serial](std::span<uint8_t> buffer) { return serial.read(buffer.data(), buffer.size()); },
-        [&serial](std::span<const uint8_t> buffer) { return serial.write(buffer.data(), buffer.size()); },
-        readBuffer, writeBuffer, WriteTimeout, WriteRetries,
-    };
-
-    std::thread reader([&hdlcpp] {
-        std::array<uint8_t, MaxPayload> data;
-        for (;;) {
-            const auto [size, address] { hdlcpp.read(data) };
-            if (size > 0)
-                handle(address, std::span(data).first(size));
-            else if (size < 0)
-                break; // Transport error
-        }
-    });
-
-    // From any thread
-    if (hdlcpp.write(0x01, payload) == -ETIME)
-        std::cerr << "Not acknowledged\n";
-
-    // ...
-    reader.join();
-}
+using HostLink = Hdlcpp::Link<Hdlcpp::Mode::Chunked, 1>;   // Point-to-point
+using BusLink = Hdlcpp::Link<Hdlcpp::Mode::Buffered, 16>;
+using Host = Hdlcpp::Blocking<1>;
 ```
 
-The platform hooks `Blocking` needs (`Hdlcpp::Mutex`, `Hdlcpp::sleepMilliseconds()`) are in `hdlcpp/platform/Std.hpp` and `hdlcpp/platform/Zephyr.hpp`, picked by `hdlcpp/platform/Platform.hpp`. Other platforms can provide their own in `HdlcppConfig.hpp`. Set `HDLCPP_BLOCKING` to 0 to leave `Blocking` out, and with it `std::function` and the platform hooks.
+### Stop-and-wait
 
-### Lower level: encode() and Decoder
+One frame waits for its ACK at a time. UI frames (`sendUnnumbered()`, `writeUnnumbered()`) are never ACKed, for links where the transport confirms delivery.
 
-The links are built from `encode()` and `Decoder`, which are usable on their own, e.g. to inspect captured traffic or build another link. `encode(frame, buffer)` encodes into a buffer, `encode(frame, chunk, write)` through a chunk, and `encode(frame, output)` byte by byte into a `void(uint8_t)` callable such as a FIFO. `Hdlcpp::encodedSizeMax(payloadSize)` is the worst case (every byte escaped) encoded size.
+### encode() and Decoder
+
+The links are built from `encode()` and `Decoder`, which can be used on their own, e.g. to inspect captured traffic. `encode()` writes a frame into a buffer, through a chunk, or byte by byte. `Hdlcpp::encodedSizeMax(size)` is the largest encoded size of a payload, with every byte escaped.
 
 ## Zephyr
 
@@ -389,8 +300,8 @@ The repository is a Zephyr module (`zephyr/module.yml`). Add it to your `west.ym
 
 and enable it with `CONFIG_HDLCPP=y` (needs `CONFIG_CPP` and C++20). Both link modes are always available. Options:
 
-* `CONFIG_HDLCPP_MAX_ADDRESSES`: the default `MaxAddresses` of `Link` and `Blocking` (default 8).
-* `CONFIG_HDLCPP_BLOCKING`: `Hdlcpp::Blocking`, on a `k_mutex` and `k_msleep()` (default off: use a `Link` from a work queue).
+* `CONFIG_HDLCPP_MAX_ADDRESSES`: the default `MaxAddresses` (8).
+* `CONFIG_HDLCPP_BLOCKING`: `Hdlcpp::Blocking`, on a `k_mutex` and `k_msleep()` (off by default).
 
 The module's Ztest suite runs with `west twister -T tests/zephyr -p native_sim` (add `-x ZEPHYR_EXTRA_MODULES=<hdlcpp>` when hdlcpp isn't in the west workspace).
 
@@ -398,11 +309,9 @@ The module's Ztest suite runs with `west twister -T tests/zephyr -p native_sim` 
 
 A python binding of `Blocking`, made using [pybind11](https://github.com/pybind/pybind11), can be found under the [python](https://github.com/bang-olufsen/hdlcpp/tree/master/python) folder which can be used e.g. for automated testing.
 
-## HDLC implementation
+## Protocol
 
-The supported frames are DATA (I-frame with Poll bit), ACK (S-frame Receive Ready), NACK (S-frame Reject) and UI (unnumbered information, RFC 1662). All DATA frames are acknowledged or negative acknowledged; UI frames are not, for links where the transport confirms delivery. The Address and Control fields use the 8-bit format, so the highest sequence number is 7. The FCS field is 16-bit.
-
-Sequence numbers are kept per address: every address is its own data link connection (as in the Linux FEP driver). A DATA frame with the same sequence number as the last one from its address is a retransmission: it is ACKed again but not delivered. An ACK only completes a write when it comes from the address written to, with the next sequence number. A link tracks a fixed number of addresses: its `MaxAddresses` template argument, `HDLCPP_MAX_ADDRESSES` (8) by default.
+The supported frames are DATA (I-frame with Poll bit), ACK (S-frame Receive Ready), NACK (S-frame Reject) and UI (unnumbered information, RFC 1662). All DATA frames are acknowledged or negative acknowledged; UI frames are not. The Address and Control fields use the 8-bit format, so the highest sequence number is 7. The FCS field is 16-bit.
 
 ### Frame
 
@@ -425,84 +334,54 @@ The decoder is a state machine fed one byte at a time. It keeps no raw (escaped)
 
 ```mermaid
 stateDiagram-v2
+    direction LR
     [*] --> Hunt
     Hunt --> Address: flag
-    Address --> Address: flag (empty frame, skipped)
     Address --> Control: byte
     Control --> Data: byte
-    Data --> Data: byte (payload, FCS held back)
-    Data --> Address: flag / Complete, Invalid or Overflow
-    Control --> Address: flag / Invalid (too short)
-    Address --> Hunt: reset()
-    Control --> Hunt: reset()
-    Data --> Hunt: reset()
+    Data --> Data: byte
+    Data --> Address: flag (frame ends)
 ```
 
-`0x7d` sets an escape flag for the next byte; `0x7d` followed by a flag aborts the frame (Invalid).
+A flag ends a frame (Complete, Invalid or Overflow) and starts the next one. Back-to-back flags are skipped, and a flag right after the control byte ends a frame that is too short (Invalid). `0x7d` escapes the next byte, and `0x7d` followed by a flag aborts the frame (Invalid). `reset()` goes back to Hunt.
 
 ### Acknowledgement
 
-DATA frames are acknowledged with the next sequence number (N(R) = N(S) + 1), and the writer only takes the ACK of its own frame: from the address written to, with that N(R).
+DATA frames are acknowledged with the next sequence number (N(R) = N(S) + 1), and the sender only takes the ACK of its own frame: from the address it sent to, with that N(R).
 
 ```mermaid
 sequenceDiagram
-    participant A
-    participant B
     A->>B: DATA N(S)=1
     B->>A: ACK N(R)=2
-    Note over A: write() returns
 ```
 
-A corrupted DATA frame is NACKed, and resent at once:
+A corrupted DATA frame is NACKed, so the sender can resend it at once:
 
 ```mermaid
 sequenceDiagram
-    participant A
-    participant B
     A-xB: DATA N(S)=1 (bad FCS)
     B->>A: NACK
     A->>B: DATA N(S)=1
-    B->>A: ACK N(R)=2
 ```
 
-A lost ACK makes the writer resend after its timeout. The receiver ACKs the retransmission again, but doesn't deliver it twice:
+A lost ACK makes the sender resend after its timeout. The receiver ACKs it again, but doesn't deliver it twice:
 
 ```mermaid
 sequenceDiagram
-    participant A
-    participant B
     A->>B: DATA N(S)=1
-    Note over B: delivered
     B-xA: ACK N(R)=2 (lost)
-    Note over A: timeout
-    A->>B: DATA N(S)=1
-    Note over B: duplicate, not delivered
+    A->>B: DATA N(S)=1 (duplicate)
     B->>A: ACK N(R)=2
-```
-
-UI frames are neither acknowledged nor checked for duplicates:
-
-```mermaid
-sequenceDiagram
-    participant A
-    participant B
-    A->>B: UI
-    Note over B: delivered
 ```
 
 ### Sequence numbers per address
 
-Every address is its own data link connection with its own sequence numbers, as the Linux FEP driver numbers them. The same N(S) on two addresses are two frames:
+Every address is its own data link connection with its own sequence numbers, as the Linux FEP driver numbers them. The same N(S) on two addresses are two frames, and both are delivered:
 
 ```mermaid
 sequenceDiagram
-    participant Host
-    participant FEP
     Host->>FEP: DATA address 0x01, N(S)=0
-    FEP->>Host: ACK address 0x01, N(R)=1
     Host->>FEP: DATA address 0x02, N(S)=0
-    Note over FEP: delivered: not a duplicate of 0x01
-    FEP->>Host: ACK address 0x02, N(R)=1
 ```
 
 ## Build and run unit tests
