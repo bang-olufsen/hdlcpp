@@ -1,0 +1,6 @@
+common:
+  tags: hdlcpp
+  integration_platforms:
+    - native_sim
+tests:
+  hdlcpp.default: {}
