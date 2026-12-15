@@ -48,6 +48,9 @@ void onReceived(std::span<const uint8_t> data)
         case Hdlcpp::Link::Event::Rejected:
             // Retransmit the outstanding frame (still in writeBuffer)
             break;
+        case Hdlcpp::Link::Event::Lost:
+            // NACK of a streamed frame: it can't be retransmitted
+            break;
         default:
             break;
         }
@@ -62,7 +65,16 @@ void send(Hdlcpp::Address address, std::span<const uint8_t> data)
 }
 ```
 
-`encode()` also takes a `void(uint8_t)` callable, to encode straight into a FIFO without a write buffer.
+`encode()` also takes a `void(uint8_t)` callable, to encode straight into a FIFO, or a small chunk buffer and a write function.
+
+#### Without a write buffer: no retransmission
+
+`streamInformation()` and `streamUnnumbered()` encode through a small chunk buffer (e.g. 64 bytes on the stack) instead of a buffer for the whole frame. The encoded frame isn't kept, so **a streamed I-frame can't be retransmitted**: its NACK is reported as `Event::Lost` (not `Rejected`), and a missing ACK is never reported. Use it where memory is short and the peer copes with a lost frame, e.g. an MCU talking to its host.
+
+```cpp
+std::array<uint8_t, 64> chunk;
+link.streamInformation(address, payload, chunk, uartWrite);
+```
 
 ### Blocking
 

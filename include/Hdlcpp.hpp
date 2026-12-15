@@ -211,6 +211,41 @@ inline int encode(const Frame& frame, std::span<uint8_t> destination)
     return size <= destination.size() ? static_cast<int>(size) : -EMSGSIZE;
 }
 
+//! @brief Encodes a frame through a small buffer, e.g. on the stack instead of a whole frame
+//! @param chunk Scratch buffer: write() is called each time it is full, and with the rest at the end
+//! @param write Called with each chunk: int(std::span<const uint8_t>), > 0 on success
+//! @return The encoded size, the result of the first failed write() (<= 0), or -EINVAL for an
+//! empty chunk. A failed write leaves the frame unfinished: the receiver drops it at the next flag.
+template <typename Write>
+int encode(const Frame& frame, std::span<uint8_t> chunk, Write&& write)
+{
+    if (chunk.empty())
+        return -EINVAL;
+
+    size_t used { 0 };
+    size_t size { 0 };
+    int error { 1 };
+    const auto flush = [&] {
+        if ((used > 0) && (error > 0)) {
+            if (const auto result { write(std::span<const uint8_t>(chunk.first(used))) }; result <= 0)
+                error = result;
+        }
+        used = 0;
+    };
+
+    encode(frame, [&](uint8_t value) {
+        if (error <= 0)
+            return;
+        chunk[used++] = value;
+        size++;
+        if (used == chunk.size())
+            flush();
+    });
+    flush();
+
+    return (error <= 0) ? error : static_cast<int>(size);
+}
+
 enum class DecodeResult : uint8_t {
     Incomplete, // More bytes needed
     Complete, // A valid frame was decoded, see Decoder::frame()
@@ -377,25 +412,30 @@ public:
         Duplicate, // A retransmitted I-frame that was already received: ACKed again, but no data
         Acknowledged, // The outstanding I-frame was ACKed
         Rejected, // The outstanding I-frame was NACKed: retransmit it
+        Lost, // The outstanding I-frame was NACKed, but it was streamed: it can't be retransmitted
     };
 
     //! @brief Encodes an I-frame with the next send sequence number of the address
-    //! @details The frame is outstanding until receive() reports it Acknowledged, or release()
+    //! @details The frame is outstanding until receive() reports it Acknowledged, or release().
+    //! Retransmit it by writing the destination again when receive() reports it Rejected.
     //! @return The encoded size, or a negative error code from <cerrno>
     int encodeInformation(Address address, std::span<const uint8_t> payload, std::span<uint8_t> destination)
     {
-        if (payload.empty())
-            return -EINVAL;
+        return information(address, payload, Retransmission::Supported,
+            [&destination](const Frame& frame) { return encode(frame, destination); });
+    }
 
-        auto& state { find(address) };
-        const auto sequenceNumber { Detail::nextSequenceNumber(state.sendSequenceNumber) };
-        const auto result { encode({ address, FrameType::Information, sequenceNumber, payload }, destination) };
-        if (result < 0)
-            return result;
-
-        state.sendSequenceNumber = sequenceNumber;
-        m_outstanding = { .address = address, .sequenceNumber = sequenceNumber, .pending = true };
-        return result;
+    //! @brief Streams an I-frame through a small chunk buffer, with the next send sequence number
+    //! @details No retransmission: the encoded frame isn't kept, so it can't be sent again. A NACK
+    //! of it is reported as Lost instead of Rejected, and a missing ACK is never reported. Use it
+    //! where memory is short and the peer copes with a lost frame (e.g. an MCU to its host).
+    //! @param write Called with each chunk: int(std::span<const uint8_t>), > 0 on success
+    //! @return The encoded size, or a negative error code from <cerrno> or write()
+    template <typename Write>
+    int streamInformation(Address address, std::span<const uint8_t> payload, std::span<uint8_t> chunk, Write&& write)
+    {
+        return information(address, payload, Retransmission::Unsupported,
+            [&chunk, &write](const Frame& frame) { return encode(frame, chunk, write); });
     }
 
     //! @brief Encodes a UI frame: no sequence number and never acknowledged
@@ -406,6 +446,18 @@ public:
             return -EINVAL;
 
         return encode({ address, FrameType::UnnumberedInformation, 0, payload }, destination);
+    }
+
+    //! @brief Streams a UI frame through a small chunk buffer
+    //! @param write Called with each chunk: int(std::span<const uint8_t>), > 0 on success
+    //! @return The encoded size, or a negative error code from <cerrno> or write()
+    template <typename Write>
+    static int streamUnnumbered(Address address, std::span<const uint8_t> payload, std::span<uint8_t> chunk, Write&& write)
+    {
+        if (payload.empty())
+            return -EINVAL;
+
+        return encode({ address, FrameType::UnnumberedInformation, 0, payload }, chunk, write);
     }
 
     //! @brief Handles a frame the Decoder ended
@@ -445,7 +497,13 @@ public:
             return Event::Acknowledged;
         case FrameType::Reject:
             // The N(R) of a NACK isn't checked: it may answer a corrupted frame
-            return isOutstanding(frame.address) ? Event::Rejected : Event::None;
+            if (!isOutstanding(frame.address))
+                return Event::None;
+            if (m_outstanding.retransmission == Retransmission::Unsupported) {
+                m_outstanding.pending = false;
+                return Event::Lost;
+            }
+            return Event::Rejected;
         case FrameType::Unknown:
             break;
         }
@@ -473,11 +531,34 @@ private:
         bool received { false };
     };
 
+    enum class Retransmission : uint8_t {
+        Supported, // Encoded into a buffer the caller can write again
+        Unsupported, // Streamed: not kept
+    };
+
     struct Outstanding {
         Address address { AddressBroadcast };
         uint8_t sequenceNumber { 0 };
+        Retransmission retransmission { Retransmission::Supported };
         bool pending { false };
     };
+
+    template <typename Encoder>
+    int information(Address address, std::span<const uint8_t> payload, Retransmission retransmission, Encoder&& encoder)
+    {
+        if (payload.empty())
+            return -EINVAL;
+
+        auto& state { find(address) };
+        const auto sequenceNumber { Detail::nextSequenceNumber(state.sendSequenceNumber) };
+        const auto result { encoder(Frame { address, FrameType::Information, sequenceNumber, payload }) };
+        if (result <= 0)
+            return result;
+
+        state.sendSequenceNumber = sequenceNumber;
+        m_outstanding = { .address = address, .sequenceNumber = sequenceNumber, .retransmission = retransmission, .pending = true };
+        return result;
+    }
 
     AddressState& find(Address address)
     {
@@ -601,6 +682,7 @@ public:
                     m_writeEvent = event;
                     break;
                 case Event::None:
+                case Event::Lost: // Never: the wrapper doesn't stream
                     break;
                 }
                 break;

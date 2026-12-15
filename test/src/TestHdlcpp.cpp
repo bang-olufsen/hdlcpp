@@ -110,6 +110,48 @@ TEST_CASE("encode", "[core]")
     }
 }
 
+TEST_CASE("encode through a chunk", "[core]")
+{
+    const uint8_t data[] { 0x55, Hdlcpp::FlagSequence, 0x01, Hdlcpp::ControlEscape, 0x02 };
+    const Hdlcpp::Frame frame { 0x7e, Hdlcpp::FrameType::Information, 3, data };
+    const auto expected { encoded(frame) };
+
+    SECTION("Every chunk size gives the same bytes")
+    {
+        for (size_t chunkSize = 1; chunkSize <= expected.size() + 2; chunkSize++) {
+            std::vector<uint8_t> chunk(chunkSize);
+            std::vector<uint8_t> written;
+            size_t writes { 0 };
+            const auto size { Hdlcpp::encode(frame, chunk, [&](std::span<const uint8_t> part) {
+                CHECK(part.size() <= chunkSize);
+                written.insert(written.end(), part.begin(), part.end());
+                writes++;
+                return static_cast<int>(part.size());
+            }) };
+            CHECK(size == static_cast<int>(expected.size()));
+            CHECK(written == expected);
+            CHECK(writes == (expected.size() + chunkSize - 1) / chunkSize);
+        }
+    }
+
+    SECTION("A failed write stops the frame")
+    {
+        std::array<uint8_t, 4> chunk {};
+        for (const int error : { -EIO, 0 }) {
+            size_t writes { 0 };
+            CHECK(Hdlcpp::encode(frame, chunk, [&](std::span<const uint8_t> part) { return ++writes == 2 ? error : static_cast<int>(part.size()); }) == error);
+            CHECK(writes == 2);
+        }
+    }
+
+    SECTION("An empty chunk is refused")
+    {
+        size_t writes { 0 };
+        CHECK(Hdlcpp::encode(frame, std::span<uint8_t> {}, [&](std::span<const uint8_t>) { return static_cast<int>(++writes); }) == -EINVAL);
+        CHECK(writes == 0);
+    }
+}
+
 TEST_CASE("decode", "[core]")
 {
     DecodeAll decode;
@@ -317,6 +359,59 @@ TEST_CASE("link", "[core]")
         CHECK(writes.frames.empty());
         CHECK(link.encodeUnnumbered(Hdlcpp::AddressBroadcast, { &data, 1 }, buffer) == sizeof(frameUnnumbered));
         CHECK_FALSE(link.outstanding());
+    }
+
+    SECTION("Streamed I-frames can't be retransmitted: a NACK loses them")
+    {
+        std::array<uint8_t, 4> chunk {};
+        Writes streamed;
+        REQUIRE(link.streamInformation(Hdlcpp::AddressBroadcast, { &data, 1 }, chunk, streamed) == sizeof(frameData_seq1));
+        std::vector<uint8_t> bytes;
+        for (const auto& part : streamed.frames)
+            bytes.insert(bytes.end(), part.begin(), part.end());
+        CHECK(bytes == ::bytes(frameData_seq1));
+        CHECK(link.outstanding());
+
+        CHECK(receive({ Hdlcpp::AddressBroadcast, Hdlcpp::FrameType::Reject, 1, {} }) == Hdlcpp::Link::Event::Lost);
+        CHECK_FALSE(link.outstanding());
+        CHECK(receive(ack(Hdlcpp::AddressBroadcast, 2)) == Hdlcpp::Link::Event::None);
+
+        // The next one is ACKed as usual
+        REQUIRE(link.streamInformation(Hdlcpp::AddressBroadcast, { &data, 1 }, chunk, streamed) > 0);
+        CHECK(receive(ack(Hdlcpp::AddressBroadcast, 3)) == Hdlcpp::Link::Event::Acknowledged);
+
+        // A buffer-encoded frame after it can be retransmitted again
+        REQUIRE(link.encodeInformation(Hdlcpp::AddressBroadcast, { &data, 1 }, buffer) > 0);
+        CHECK(receive({ Hdlcpp::AddressBroadcast, Hdlcpp::FrameType::Reject, 3, {} }) == Hdlcpp::Link::Event::Rejected);
+    }
+
+    SECTION("A failed stream uses no sequence number")
+    {
+        std::array<uint8_t, 4> chunk {};
+        const auto failing = [](std::span<const uint8_t>) { return -EIO; };
+        CHECK(link.streamInformation(0x01, { &data, 1 }, chunk, failing) == -EIO);
+        CHECK_FALSE(link.outstanding());
+        CHECK(link.streamInformation(0x01, {}, chunk, failing) == -EINVAL);
+
+        Writes streamed;
+        REQUIRE(link.streamInformation(0x01, { &data, 1 }, chunk, streamed) > 0);
+        DecodeAll decode;
+        for (const auto& part : streamed.frames)
+            decode.push(part);
+        CHECK(decode.frames.back().sequenceNumber == 1);
+    }
+
+    SECTION("Streamed UI frames")
+    {
+        std::array<uint8_t, 3> chunk {};
+        Writes streamed;
+        CHECK(Hdlcpp::Link::streamUnnumbered(Hdlcpp::AddressBroadcast, { &data, 1 }, chunk, streamed) == sizeof(frameUnnumbered));
+        std::vector<uint8_t> bytes;
+        for (const auto& part : streamed.frames)
+            bytes.insert(bytes.end(), part.begin(), part.end());
+        CHECK(bytes == ::bytes(frameUnnumbered));
+        CHECK_FALSE(link.outstanding());
+        CHECK(Hdlcpp::Link::streamUnnumbered(Hdlcpp::AddressBroadcast, {}, chunk, streamed) == -EINVAL);
     }
 
     SECTION("More addresses than tracked forget the oldest")
