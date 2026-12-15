@@ -22,22 +22,28 @@
 
 #pragma once
 
-// The library has two layers:
-//
-// - The core (encode(), Decoder, Link) does no I/O, takes no locks, doesn't allocate and
-//   doesn't block. It runs in one context (e.g. a work queue) and the caller owns all buffers.
-// - Hdlcpp is a blocking read()/write() wrapper on top of the core, for a reader thread plus
-//   writer threads (e.g. on Linux).
-//
-// Include this header only: it includes the parts the configuration needs (HdlcppPlatform.hpp).
+// Settings and platform hooks of hdlcpp, included by Hdlcpp.hpp. Settings are compile
+// definitions; the Zephyr module sets them from Kconfig (CONFIG_HDLCPP_*).
 
-#include "HdlcppPlatform.hpp"
+// The number of addresses Link keeps sequence numbers for
+#ifndef HDLCPP_MAX_ADDRESSES
+#define HDLCPP_MAX_ADDRESSES 8
+#endif
 
-#include "HdlcppDecoder.hpp"
-#include "HdlcppEncode.hpp"
-#include "HdlcppFrame.hpp"
-#include "HdlcppLink.hpp"
+// Set to 0 to leave out the blocking Hdlcpp wrapper, and with it std::function and the platform
+// hooks (the Zephyr module does so unless CONFIG_HDLCPP_BLOCKING)
+#ifndef HDLCPP_BLOCKING
+#define HDLCPP_BLOCKING 1
+#endif
 
+// The blocking wrapper needs Hdlcpp::Mutex (with lock()/unlock()) and Hdlcpp::sleepMilliseconds().
+// A platform without std::mutex or std::this_thread can provide its own in HdlcppConfig.hpp.
 #if HDLCPP_BLOCKING
-#include "HdlcppBlocking.hpp"
+#if __has_include(<HdlcppConfig.hpp>)
+#include <HdlcppConfig.hpp>
+#elif defined(__ZEPHYR__)
+#include <hdlcpp/platform/Zephyr.hpp>
+#else
+#include <hdlcpp/platform/Std.hpp>
+#endif
 #endif

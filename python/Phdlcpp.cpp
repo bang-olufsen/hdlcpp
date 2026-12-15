@@ -1,4 +1,4 @@
-#include "../include/Hdlcpp.hpp"
+#include <hdlcpp/Hdlcpp.hpp>
 #include <pybind11/functional.h>
 #include <pybind11/pybind11.h>
 #include <memory>

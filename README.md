@@ -10,6 +10,8 @@ Hdlcpp has two layers:
 * The core: `encode()`, `Decoder` and `Link`. It does no I/O, takes no locks, doesn't allocate or block, and works on buffers the caller owns. Use it from one context, e.g. an RTOS work queue.
 * `Hdlcpp::Hdlcpp`: a blocking `read()`/`write()` on top of the core, for a reader thread and writer threads (e.g. on Linux).
 
+Include `<hdlcpp/Hdlcpp.hpp>` only. It includes the parts the configuration needs from `hdlcpp/core/`, `hdlcpp/blocking/` and `hdlcpp/platform/`.
+
 ```mermaid
 flowchart LR
     rx[Transport RX] -- bytes --> decoder[Decoder]
@@ -85,7 +87,7 @@ hdlcpp = std::make_shared<Hdlcpp::Hdlcpp>(
     readBuffer, writeBuffer, writeTimeout, writeRetries);
 ```
 
-`readBuffer` holds the largest payload, `writeBuffer` `Hdlcpp::encodedSizeMax()` of it. `read()` must run in a thread of its own, as it receives the ACKs `write()` waits for. The platform hooks it needs (`Hdlcpp::Mutex`, `Hdlcpp::sleepMilliseconds()`) are in `HdlcppStd.hpp` and `HdlcppZephyr.hpp`, picked by `HdlcppPlatform.hpp`. Other platforms can provide their own in `HdlcppConfig.hpp`.
+`readBuffer` holds the largest payload, `writeBuffer` `Hdlcpp::encodedSizeMax()` of it. `read()` must run in a thread of its own, as it receives the ACKs `write()` waits for. The platform hooks it needs (`Hdlcpp::Mutex`, `Hdlcpp::sleepMilliseconds()`) are in `hdlcpp/platform/Std.hpp` and `hdlcpp/platform/Zephyr.hpp`, picked by `hdlcpp/platform/Platform.hpp`. Other platforms can provide their own in `HdlcppConfig.hpp`.
 
 ## Zephyr
 

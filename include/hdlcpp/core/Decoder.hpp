@@ -26,7 +26,7 @@
 #include <cstdint>
 #include <span>
 
-#include "HdlcppFrame.hpp"
+#include <hdlcpp/core/Frame.hpp>
 
 namespace Hdlcpp {
 

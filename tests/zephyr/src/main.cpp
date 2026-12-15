@@ -6,7 +6,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/ztest.h>
 
-#include <Hdlcpp.hpp>
+#include <hdlcpp/Hdlcpp.hpp>
 
 #include <array>
 

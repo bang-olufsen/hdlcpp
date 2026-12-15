@@ -29,10 +29,10 @@
 #include <cstdint>
 #include <span>
 
-#include "HdlcppDecoder.hpp"
-#include "HdlcppEncode.hpp"
-#include "HdlcppFrame.hpp"
-#include "HdlcppPlatform.hpp"
+#include <hdlcpp/core/Decoder.hpp>
+#include <hdlcpp/core/Encode.hpp>
+#include <hdlcpp/core/Frame.hpp>
+#include <hdlcpp/platform/Platform.hpp>
 
 namespace Hdlcpp {
 

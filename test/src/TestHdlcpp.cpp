@@ -1,6 +1,6 @@
 #include <catch.hpp>
 
-#include "Hdlcpp.hpp"
+#include <hdlcpp/Hdlcpp.hpp>
 
 #include <condition_variable>
 #include <cstring>

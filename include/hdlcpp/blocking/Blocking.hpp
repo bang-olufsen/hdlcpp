@@ -33,13 +33,13 @@
 #include <mutex>
 #include <span>
 
-#include "HdlcppDecoder.hpp"
-#include "HdlcppEncode.hpp"
-#include "HdlcppLink.hpp"
-#include "HdlcppPlatform.hpp"
+#include <hdlcpp/core/Decoder.hpp>
+#include <hdlcpp/core/Encode.hpp>
+#include <hdlcpp/core/Link.hpp>
+#include <hdlcpp/platform/Platform.hpp>
 
 #if !HDLCPP_BLOCKING
-#error "Include Hdlcpp.hpp: the blocking wrapper needs HDLCPP_BLOCKING"
+#error "Include hdlcpp/Hdlcpp.hpp: the blocking wrapper needs HDLCPP_BLOCKING"
 #endif
 
 namespace Hdlcpp {
