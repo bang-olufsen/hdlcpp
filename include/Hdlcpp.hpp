@@ -22,15 +22,27 @@
 
 #pragma once
 
+// The library has two layers:
+//
+// - The core (Encoder functions, Decoder, Link) does no I/O, takes no locks, doesn't allocate and
+//   doesn't block. It runs in one context (e.g. a work queue) and the caller owns all buffers.
+// - Hdlcpp is a blocking read()/write() wrapper on top of the core, for a reader thread plus
+//   writer threads (e.g. on Linux).
+
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <span>
 
 // Platforms without std::mutex or std::this_thread (e.g. RTOS toolchains) can provide
-// HdlcppConfig.hpp, defining Hdlcpp::Mutex (with lock()/unlock()) and Hdlcpp::sleepMilliseconds()
+// HdlcppConfig.hpp, defining Hdlcpp::Mutex (with lock()/unlock()) and Hdlcpp::sleepMilliseconds().
+// Only the blocking Hdlcpp wrapper uses them.
 #if __has_include(<HdlcppConfig.hpp>)
 #include <HdlcppConfig.hpp>
 #else
@@ -49,232 +61,623 @@ inline void sleepMilliseconds(uint16_t milliseconds)
 
 namespace Hdlcpp {
 
-template <typename T>
-class Buffer {
-    using Container = std::span<T>;
+using Address = uint8_t;
+inline constexpr Address AddressBroadcast { 0xff };
 
+// For details see: https://en.wikipedia.org/wiki/High-Level_Data_Link_Control#Structure
+enum class FrameType : uint8_t {
+    Unknown, // A frame type that isn't supported (e.g. RNR, SREJ or a U-frame other than UI)
+    Information, // I-frame: data, acknowledged by the receiver
+    ReceiveReady, // S-frame RR: ACK
+    Reject, // S-frame REJ: NACK
+    UnnumberedInformation, // U-frame UI: data, not acknowledged (RFC 1662)
+};
+
+struct Frame {
+    Address address { AddressBroadcast };
+    FrameType type { FrameType::Unknown };
+    // N(S) of an I-frame, N(R) of an S-frame, unused for UI
+    uint8_t sequenceNumber { 0 };
+    std::span<const uint8_t> payload {};
+};
+
+inline constexpr uint8_t FlagSequence { 0x7e };
+inline constexpr uint8_t ControlEscape { 0x7d };
+inline constexpr uint8_t EscapeMask { 0x20 };
+inline constexpr size_t FcsSize { sizeof(uint16_t) };
+
+//! @return The worst case (every byte escaped) size of an encoded frame with the given payload size
+constexpr size_t encodedSizeMax(size_t payloadSize)
+{
+    // Flag, then address, control, payload and FCS (each byte possibly escaped), then flag
+    return 1 + 2 * (1 + 1 + payloadSize + FcsSize) + 1;
+}
+
+//! The size of an encoded S-frame (no payload), so ACKs and NACKs fit on the stack
+inline constexpr size_t SupervisoryFrameSizeMax { encodedSizeMax(0) };
+
+namespace Detail {
+
+inline constexpr uint16_t FcsInitValue { 0xffff };
+inline constexpr uint16_t FcsGoodValue { 0xf0b8 };
+inline constexpr uint8_t SequenceNumberMask { 0x07 };
+
+// Control field bits, 8 bit format
+inline constexpr uint8_t ControlSFrameBit { 0 };
+inline constexpr uint8_t ControlSendSequenceNumberBit { 1 };
+inline constexpr uint8_t ControlSFrameTypeBit { 2 };
+inline constexpr uint8_t ControlPollBit { 4 };
+inline constexpr uint8_t ControlReceiveSequenceNumberBit { 5 };
+inline constexpr uint8_t ControlUFrameMask { 0x03 };
+inline constexpr uint8_t ControlUnnumberedInformation { 0x03 };
+inline constexpr uint8_t SFrameTypeReceiveReady { 0 };
+inline constexpr uint8_t SFrameTypeReject { 2 };
+
+// FCS-16 (CRC-16/X-25, RFC 1662), computed a nibble at a time: a 32 byte table instead of 512
+inline constexpr auto FcsTable { [] {
+    std::array<uint16_t, 16> table {};
+    for (size_t i = 0; i < table.size(); i++) {
+        auto value { static_cast<uint16_t>(i) };
+        for (int bit = 0; bit < 4; bit++)
+            value = (value & 1) ? static_cast<uint16_t>((value >> 1) ^ 0x8408) : static_cast<uint16_t>(value >> 1);
+        table[i] = value;
+    }
+    return table;
+}() };
+
+constexpr uint16_t fcs16(uint16_t fcs, uint8_t value)
+{
+    fcs = (fcs >> 4) ^ FcsTable[(fcs ^ value) & 0x0f];
+    return (fcs >> 4) ^ FcsTable[(fcs ^ (value >> 4)) & 0x0f];
+}
+
+constexpr uint8_t nextSequenceNumber(uint8_t value)
+{
+    return (value + 1) & SequenceNumberMask;
+}
+
+constexpr uint8_t encodeControl(FrameType type, uint8_t sequenceNumber)
+{
+    sequenceNumber &= SequenceNumberMask;
+
+    switch (type) {
+    case FrameType::Information:
+        // Poll bit set, as the receiver must answer with an ACK or NACK
+        return (sequenceNumber << ControlSendSequenceNumberBit) | (1 << ControlPollBit);
+    case FrameType::ReceiveReady:
+        return (sequenceNumber << ControlReceiveSequenceNumberBit) | (SFrameTypeReceiveReady << ControlSFrameTypeBit) | (1 << ControlSFrameBit);
+    case FrameType::Reject:
+        return (sequenceNumber << ControlReceiveSequenceNumberBit) | (SFrameTypeReject << ControlSFrameTypeBit) | (1 << ControlSFrameBit);
+    case FrameType::UnnumberedInformation:
+    case FrameType::Unknown:
+        break;
+    }
+
+    return ControlUnnumberedInformation;
+}
+
+constexpr void decodeControl(uint8_t control, Frame& frame)
+{
+    if ((control & ControlUFrameMask) == ControlUFrameMask) {
+        // U-frame, of which only UI is supported (with or without the Poll bit)
+        const bool ui { (control & ~(1 << ControlPollBit)) == ControlUnnumberedInformation };
+        frame.type = ui ? FrameType::UnnumberedInformation : FrameType::Unknown;
+        frame.sequenceNumber = 0;
+    } else if (control & (1 << ControlSFrameBit)) {
+        // RNR and SREJ are not supported: like REJ they ask for a retransmission
+        const bool rr { ((control >> ControlSFrameTypeBit) & 0x3) == SFrameTypeReceiveReady };
+        frame.type = rr ? FrameType::ReceiveReady : FrameType::Reject;
+        frame.sequenceNumber = (control >> ControlReceiveSequenceNumberBit) & SequenceNumberMask;
+    } else {
+        // I-frame. Its N(R) is not used: every I-frame is acknowledged by an S-frame.
+        frame.type = FrameType::Information;
+        frame.sequenceNumber = (control >> ControlSendSequenceNumberBit) & SequenceNumberMask;
+    }
+}
+
+} // namespace Detail
+
+//! @brief Encodes a frame byte by byte, e.g. straight into a transport FIFO
+//! @param output Called with every byte of the encoded frame: void(uint8_t)
+template <typename Output>
+    requires std::invocable<Output, uint8_t>
+constexpr void encode(const Frame& frame, Output&& output)
+{
+    uint16_t fcs { Detail::FcsInitValue };
+
+    const auto escaped = [&output](uint8_t value) {
+        if ((value == FlagSequence) || (value == ControlEscape)) {
+            output(ControlEscape);
+            value ^= EscapeMask;
+        }
+        output(value);
+    };
+    const auto field = [&fcs, &escaped](uint8_t value) {
+        fcs = Detail::fcs16(fcs, value);
+        escaped(value);
+    };
+
+    output(FlagSequence);
+    field(frame.address);
+    field(Detail::encodeControl(frame.type, frame.sequenceNumber));
+    for (const auto byte : frame.payload)
+        field(byte);
+
+    // The FCS is sent inverted, least significant byte first
+    fcs ^= 0xffff;
+    escaped(fcs & 0xff);
+    escaped(fcs >> 8);
+    output(FlagSequence);
+}
+
+//! @brief Encodes a frame into a buffer
+//! @return The encoded size, or -EMSGSIZE if it doesn't fit (see encodedSizeMax())
+inline int encode(const Frame& frame, std::span<uint8_t> destination)
+{
+    size_t size { 0 };
+    encode(frame, [&](uint8_t value) {
+        if (size < destination.size())
+            destination[size] = value;
+        size++;
+    });
+
+    return size <= destination.size() ? static_cast<int>(size) : -EMSGSIZE;
+}
+
+enum class DecodeResult : uint8_t {
+    Incomplete, // More bytes needed
+    Complete, // A valid frame was decoded, see Decoder::frame()
+    Invalid, // A frame with a bad FCS, too short or aborted (best effort Decoder::frame())
+    Overflow, // A valid frame with a payload larger than the buffer was dropped
+};
+
+//! @brief Decodes frames byte by byte: a state machine, so no raw (escaped) data is buffered
+class Decoder {
 public:
-    Buffer(Container buffer)
+    //! @param buffer Holds the payload of one frame: as large as the largest payload expected
+    explicit Decoder(std::span<uint8_t> buffer)
         : m_buffer(buffer)
     {
     }
 
-    [[nodiscard]] bool empty() const
+    //! @brief Feeds one received byte
+    //! @return Complete when a frame ended: Decoder::frame() is valid until the next push()
+    DecodeResult push(uint8_t value)
     {
-        return std::span<typename Container::value_type>(m_head, m_tail).empty();
-    }
-
-    constexpr size_t capacity()
-    {
-        return m_buffer.size();
-    }
-
-    typename Container::iterator begin()
-    {
-        return m_head;
-    }
-
-    typename Container::iterator end()
-    {
-        return m_tail;
-    }
-
-    Container dataSpan()
-    {
-        return { m_head, m_tail };
-    }
-
-    Container unusedSpan()
-    {
-        return { m_tail, m_buffer.end() };
-    }
-
-    void appendToTail(size_t tail)
-    {
-        m_tail += tail;
-    }
-
-    constexpr typename Container::iterator erase(typename Container::iterator first, typename Container::iterator last)
-    {
-        if (last < m_tail) {
-            Container toBeMoved(last, m_tail);
-            for (const auto& byte : toBeMoved) {
-                *first++ = byte;
-            }
+        if (value == FlagSequence) {
+            // A flag both ends a frame and starts the next one
+            const auto result { finish() };
+            start();
+            return result;
         }
-        m_tail = first;
-        return m_tail;
+
+        if (m_state == State::Hunt)
+            return DecodeResult::Incomplete;
+
+        if (value == ControlEscape) {
+            m_escaped = true;
+            return DecodeResult::Incomplete;
+        }
+
+        if (m_escaped) {
+            m_escaped = false;
+            value ^= EscapeMask;
+        }
+
+        m_fcs = Detail::fcs16(m_fcs, value);
+
+        switch (m_state) {
+        case State::Hunt:
+            break;
+        case State::Address:
+            m_frame.address = value;
+            m_state = State::Control;
+            break;
+        case State::Control:
+            m_control = value;
+            m_state = State::Data;
+            break;
+        case State::Data:
+            // The last two bytes are the FCS: hold them back, so they never reach the payload
+            if (m_heldCount == m_held.size()) {
+                if (m_size < m_buffer.size())
+                    m_buffer[m_size] = m_held[0];
+                else
+                    m_overflow = true;
+                m_size++;
+                m_held[0] = m_held[1];
+                m_held[1] = value;
+            } else {
+                m_held[m_heldCount++] = value;
+            }
+            break;
+        }
+
+        return DecodeResult::Incomplete;
     }
 
-    void clear()
+    struct PushResult {
+        size_t consumed;
+        DecodeResult result;
+    };
+
+    //! @brief Feeds received bytes until a frame ends
+    //! @return The bytes consumed (feed the rest after handling the frame) and the result
+    PushResult push(std::span<const uint8_t> data)
     {
-        m_head = m_buffer.begin();
-        m_tail = m_head;
+        for (size_t i = 0; i < data.size(); i++) {
+            if (const auto result { push(data[i]) }; result != DecodeResult::Incomplete)
+                return { i + 1, result };
+        }
+
+        return { data.size(), DecodeResult::Incomplete };
+    }
+
+    //! @brief The last frame that ended (Complete or Invalid)
+    const Frame& frame() const
+    {
+        return m_frame;
+    }
+
+    //! @brief Drops a partially received frame and waits for the next flag
+    void reset()
+    {
+        m_state = State::Hunt;
     }
 
 private:
-    Container m_buffer {};
-    typename Container::iterator m_head { m_buffer.begin() };
-    typename Container::iterator m_tail { m_buffer.begin() };
+    enum class State : uint8_t {
+        Hunt, // Waiting for a flag
+        Address,
+        Control,
+        Data,
+    };
+
+    void start()
+    {
+        m_state = State::Address;
+        m_escaped = false;
+        m_overflow = false;
+        m_fcs = Detail::FcsInitValue;
+        m_heldCount = 0;
+        m_size = 0;
+    }
+
+    DecodeResult finish()
+    {
+        // Back-to-back flags (an empty frame) are discarded silently, according to HDLC
+        if ((m_state == State::Hunt) || (m_state == State::Address))
+            return DecodeResult::Incomplete;
+
+        m_frame.payload = {};
+        if (m_state != State::Data) {
+            m_frame.type = FrameType::Unknown;
+            return DecodeResult::Invalid;
+        }
+
+        Detail::decodeControl(m_control, m_frame);
+
+        // Too short, aborted (escape followed by a flag) or corrupted
+        if ((m_heldCount < m_held.size()) || m_escaped || (m_fcs != Detail::FcsGoodValue))
+            return DecodeResult::Invalid;
+
+        if (m_overflow)
+            return DecodeResult::Overflow;
+
+        m_frame.payload = m_buffer.first(m_size);
+        return DecodeResult::Complete;
+    }
+
+    std::span<uint8_t> m_buffer;
+    Frame m_frame {};
+    size_t m_size { 0 };
+    uint16_t m_fcs { Detail::FcsInitValue };
+    std::array<uint8_t, FcsSize> m_held {};
+    uint8_t m_heldCount { 0 };
+    uint8_t m_control { 0 };
+    State m_state { State::Hunt };
+    bool m_escaped { false };
+    bool m_overflow { false };
 };
 
-using Container = std::span<uint8_t>;
-using ConstContainer = const std::span<const Container::element_type>;
-using value_type = Container::value_type;
+//! @brief The HDLC link state (stop-and-wait ARQ): sequence numbers, ACK/NACK and duplicates
+//!
+//! Sequence numbers are kept per address, as the Linux FEP driver does: every address is its own
+//! data link connection. Not thread safe: use it from one context.
+//!
+//! @tparam MaxAddresses The number of addresses tracked. When more addresses are used, the least
+//! recently added one is forgotten: its next frame can't be detected as a duplicate.
+template <size_t MaxAddresses = 8>
+class Link {
+public:
+    static_assert(MaxAddresses > 0);
 
-template <size_t Capacity>
-using StaticBuffer = std::array<Container::value_type, Capacity>;
+    enum class Event : uint8_t {
+        None, // Nothing for the caller (e.g. an unsupported or invalid frame)
+        Data, // An I-frame or UI frame with data for the caller: Frame::payload
+        Duplicate, // A retransmitted I-frame that was already received: ACKed again, but no data
+        Acknowledged, // The outstanding I-frame was ACKed
+        Rejected, // The outstanding I-frame was NACKed: retransmit it
+    };
 
-template <size_t Capacity>
-struct Calculate {
-    // For details see: https://en.wikipedia.org/wiki/High-Level_Data_Link_Control#Structure
-    static constexpr size_t WithOverhead { Capacity * 2 + 8 };
+    //! @brief Encodes an I-frame with the next send sequence number of the address
+    //! @details The frame is outstanding until receive() reports it Acknowledged, or release()
+    //! @return The encoded size, or a negative error code from <cerrno>
+    int encodeInformation(Address address, std::span<const uint8_t> payload, std::span<uint8_t> destination)
+    {
+        if (payload.empty())
+            return -EINVAL;
+
+        auto& state { find(address) };
+        const auto sequenceNumber { Detail::nextSequenceNumber(state.sendSequenceNumber) };
+        const auto result { encode({ address, FrameType::Information, sequenceNumber, payload }, destination) };
+        if (result < 0)
+            return result;
+
+        state.sendSequenceNumber = sequenceNumber;
+        m_outstanding = { .address = address, .sequenceNumber = sequenceNumber, .pending = true };
+        return result;
+    }
+
+    //! @brief Encodes a UI frame: no sequence number and never acknowledged
+    //! @return The encoded size, or a negative error code from <cerrno>
+    static int encodeUnnumbered(Address address, std::span<const uint8_t> payload, std::span<uint8_t> destination)
+    {
+        if (payload.empty())
+            return -EINVAL;
+
+        return encode({ address, FrameType::UnnumberedInformation, 0, payload }, destination);
+    }
+
+    //! @brief Handles a frame the Decoder ended
+    //! @param write Called with the ACK/NACK to send: int(std::span<const uint8_t>)
+    template <typename Write>
+    Event receive(DecodeResult result, const Frame& frame, Write&& write)
+    {
+        if (result == DecodeResult::Invalid) {
+            // Ask for a retransmission of a corrupted I-frame, instead of waiting for a timeout.
+            // Its fields are not trustworthy: the sender doesn't check the N(R) of a NACK.
+            if (frame.type == FrameType::Information)
+                reply(frame.address, FrameType::Reject, frame.sequenceNumber, write);
+            return Event::None;
+        }
+
+        if (result != DecodeResult::Complete)
+            return Event::None;
+
+        switch (frame.type) {
+        case FrameType::Information: {
+            // The ACK is sent for duplicates too: the previous ACK may have been lost
+            auto& state { find(frame.address) };
+            reply(frame.address, FrameType::ReceiveReady, Detail::nextSequenceNumber(frame.sequenceNumber), write);
+            if (state.received && (state.receivedSequenceNumber == frame.sequenceNumber))
+                return Event::Duplicate;
+
+            state.received = true;
+            state.receivedSequenceNumber = frame.sequenceNumber;
+            return Event::Data;
+        }
+        case FrameType::UnnumberedInformation:
+            return Event::Data;
+        case FrameType::ReceiveReady:
+            if (!isOutstanding(frame.address) || (frame.sequenceNumber != Detail::nextSequenceNumber(m_outstanding.sequenceNumber)))
+                return Event::None;
+            m_outstanding.pending = false;
+            return Event::Acknowledged;
+        case FrameType::Reject:
+            // The N(R) of a NACK isn't checked: it may answer a corrupted frame
+            return isOutstanding(frame.address) ? Event::Rejected : Event::None;
+        case FrameType::Unknown:
+            break;
+        }
+
+        return Event::None;
+    }
+
+    //! @return Whether an I-frame waits for its ACK
+    bool outstanding() const
+    {
+        return m_outstanding.pending;
+    }
+
+    //! @brief Gives up on the outstanding I-frame (e.g. no ACK after the retries)
+    void release()
+    {
+        m_outstanding.pending = false;
+    }
+
+private:
+    struct AddressState {
+        Address address { AddressBroadcast };
+        uint8_t sendSequenceNumber { 0 };
+        uint8_t receivedSequenceNumber { 0 };
+        bool received { false };
+    };
+
+    struct Outstanding {
+        Address address { AddressBroadcast };
+        uint8_t sequenceNumber { 0 };
+        bool pending { false };
+    };
+
+    AddressState& find(Address address)
+    {
+        const auto end { m_states.begin() + m_stateCount };
+        if (const auto it { std::find_if(m_states.begin(), end, [address](const auto& state) { return state.address == address; }) }; it != end)
+            return *it;
+
+        if (m_stateCount < m_states.size()) {
+            m_states[m_stateCount] = { .address = address };
+            return m_states[m_stateCount++];
+        }
+
+        auto& state { m_states[m_nextEvicted] };
+        m_nextEvicted = (m_nextEvicted + 1) % m_states.size();
+        state = { .address = address };
+        return state;
+    }
+
+    bool isOutstanding(Address address) const
+    {
+        return m_outstanding.pending && (m_outstanding.address == address);
+    }
+
+    template <typename Write>
+    static void reply(Address address, FrameType type, uint8_t sequenceNumber, Write& write)
+    {
+        std::array<uint8_t, SupervisoryFrameSizeMax> buffer {};
+        const auto size { encode({ address, type, sequenceNumber, {} }, buffer) };
+        write(std::span<const uint8_t>(buffer).first(static_cast<size_t>(size)));
+    }
+
+    std::array<AddressState, MaxAddresses> m_states {};
+    size_t m_stateCount { 0 };
+    size_t m_nextEvicted { 0 };
+    Outstanding m_outstanding {};
 };
 
-using TransportRead = std::function<int(Container buffer)>;
-using TransportWrite = std::function<int(ConstContainer buffer)>;
-
-using TransportAddress = uint8_t;
-static constexpr TransportAddress AddressBroadcast { 0xff };
+using TransportRead = std::function<int(std::span<uint8_t> buffer)>;
+using TransportWrite = std::function<int(std::span<const uint8_t> buffer)>;
 
 struct ReadResponse {
-    const int size;
-    const TransportAddress address;
+    int size;
+    Address address;
 };
 
-//! @param Capacity The buffer size to be allocated for encoding/decoding frames
+//! @brief Blocking read()/write() on top of the core, for one reader thread and writer threads
+//!
+//! read() is expected to run continuously in one thread, as it receives the ACKs write() waits
+//! for. One mutex guards the link state and the transport writes, and is never held while waiting.
 class Hdlcpp {
 public:
-    //! @brief Constructs the Hdlcpp instance
-    //! @param read A std::function for reading from the transport layer (e.g. UART)
-    //! @param write A std::function for writing to the transport layer (e.g. UART)
-    //! @param writeTimeout The write timeout in milliseconds to wait for an ack/nack
-    //! @param writeRetries The number of write retries in case of timeout
-    Hdlcpp(TransportRead read, TransportWrite write, Container readBuffer, Container writeBuffer, uint16_t writeTimeout = 100, uint8_t writeRetries = 1)
-        : transportRead(std::move(read))
-        , transportWrite(std::move(write))
-        , readBuffer(readBuffer)
-        , writeBuffer(writeBuffer)
-        , readFrame(FrameNack)
-        , writeTimeout(writeTimeout)
-        , writeRetries(writeRetries)
+    //! @param read Reads from the transport layer (e.g. UART), may block
+    //! @param write Writes to the transport layer (e.g. UART)
+    //! @param readBuffer Holds the payload of a received frame: the largest payload expected
+    //! @param writeBuffer Holds an encoded frame: encodedSizeMax() of the largest payload sent
+    //! @param writeTimeout The time in milliseconds to wait for an ACK/NACK, 0 to not wait
+    //! @param writeRetries The number of retransmissions after a timeout or NACK
+    Hdlcpp(TransportRead read, TransportWrite write, std::span<uint8_t> readBuffer, std::span<uint8_t> writeBuffer,
+        uint16_t writeTimeout = 100, uint8_t writeRetries = 1)
+        : m_transportRead(std::move(read))
+        , m_transportWrite(std::move(write))
+        , m_decoder(readBuffer)
+        , m_writeBuffer(writeBuffer)
+        , m_writeTimeout(writeTimeout)
+        , m_writeRetries(writeRetries)
     {
     }
 
-    //! @brief Destructs the Hdlcpp instance
     virtual ~Hdlcpp() = default;
 
-    //! @brief Reads decoded data from the transport layer (blocks if TransportRead is blocking)
-    //! @param data A pointer to an allocated buffer (should be bigger than max frame length)
-    //! @param length The length of the allocated buffer
-    //! @return The number of bytes received if positive or an error code from <cerrno>
-    virtual ReadResponse read(Container buffer)
+    //! @brief Reads the payload of the next I-frame or UI frame, handling the ACKs/NACKs on the way
+    //! @param buffer Receives the payload
+    //! @return The payload size and address. 0 for a duplicate or when closed after an ACK/NACK,
+    //! otherwise a negative error code from <cerrno> (from the transport, or -ENOMSG, -EIO and
+    //! -EMSGSIZE when closed).
+    virtual ReadResponse read(std::span<uint8_t> buffer)
     {
-        int result;
-        TransportAddress address { AddressBroadcast };
-        uint16_t discardBytes;
+        int result { -ENOMSG };
 
-        if (!buffer.data() || buffer.empty() || (buffer.size() > readBuffer.capacity()))
-            return { -EINVAL, address };
+        if (buffer.empty())
+            return { -EINVAL, AddressBroadcast };
 
         do {
-            bool doTransportRead { true };
-            if (!readBuffer.empty()) {
-                // Try to decode the readBuffer before potentially blocking in the transportRead
-                result = decode(address, readFrame, readSequenceNumber, readBuffer.dataSpan(), buffer, discardBytes);
-                if (result >= 0) {
-                    doTransportRead = false;
-                } else if (readBuffer.unusedSpan().size() == 0) {
-                    // Drop the buffer in an attempt to recover from getting
-                    // filled with an invalid message.
-                    // FIXME: really start/stop codes should be tracked to
-                    //        implement this in a more fail-safe way
-                    readBuffer.clear();
+            // Decode what is left from the last transport read, then read the transport once
+            bool transportRead { false };
+            for (;;) {
+                if (m_pending.empty()) {
+                    if (transportRead)
+                        break;
+                    const auto size { m_transportRead(m_readChunk) };
+                    if (size <= 0)
+                        return { size, AddressBroadcast };
+                    m_pending = std::span<const uint8_t>(m_readChunk).first(static_cast<size_t>(size));
+                    transportRead = true;
                 }
-            }
 
-            if (doTransportRead) {
-                if ((result = transportRead(readBuffer.unusedSpan())) <= 0)
-                    return { result, address };
+                const auto [consumed, decodeResult] { m_decoder.push(m_pending) };
+                m_pending = m_pending.subspan(consumed);
+                if (decodeResult == DecodeResult::Incomplete) {
+                    result = -ENOMSG;
+                    continue;
+                }
 
-                readBuffer.appendToTail(result);
-                result = decode(address, readFrame, readSequenceNumber, readBuffer.dataSpan(), buffer, discardBytes);
-            }
+                const auto& frame { m_decoder.frame() };
+                result = (decodeResult == DecodeResult::Invalid) ? -EIO : (decodeResult == DecodeResult::Overflow) ? -EMSGSIZE
+                                                                                                                   : 0;
 
-            if (discardBytes > 0) {
-                readBuffer.erase(readBuffer.begin(), readBuffer.begin() + discardBytes);
-            }
-
-            if (result >= 0) {
-                switch (readFrame) {
-                case FrameData:
-                    nextSequenceNumber(readSequenceNumber);
-                    writeFrame(address, FrameAck, readSequenceNumber, {});
-
-                    // If sequence number matches last sequence number
-                    // it must mean that we're dealing with a retransmission
-                    // We already sent ACK so just ignore the message's data as
-                    // we've already handled it
-                    if (readSequenceNumber == lastReadSequenceNumber) {
-                        return { 0, address };
-                    } else {
-                        lastReadSequenceNumber = readSequenceNumber;
-                        return { result, address };
+                switch (const auto event { receive(decodeResult, frame) }) {
+                case Event::Data:
+                    if (frame.payload.size() > buffer.size()) {
+                        result = -EMSGSIZE;
+                        break;
                     }
-                case FrameAck:
-                case FrameNack:
-                    writeResult = readFrame;
+                    std::copy(frame.payload.begin(), frame.payload.end(), buffer.begin());
+                    return { static_cast<int>(frame.payload.size()), frame.address };
+                case Event::Duplicate:
+                    return { 0, frame.address };
+                case Event::Acknowledged:
+                case Event::Rejected:
+                    m_writeEvent = event;
                     break;
-                case FrameUnnumbered:
-                    // UI frames are not acknowledged and carry no sequence number
-                    return { result, address };
+                case Event::None:
+                    break;
                 }
-            } else if ((result == -EIO) && (readFrame == FrameData)) {
-                writeFrame(address, FrameNack, readSequenceNumber, {});
+                break;
             }
-        } while (!stopped);
+        } while (!m_stopped);
 
-        return { result, address };
+        return { result, m_decoder.frame().address };
     }
 
-    //! @brief Writes data to be encoded and sent to the transport layer (thread safe)
+    //! @brief Writes data in an I-frame and waits for its ACK (thread safe)
     //! @param address Address of the receiver
     //! @param buffer Buffer storing the data to be sent
     //! @return The number of bytes sent if positive or an error code from <cerrno>
-    virtual int write(TransportAddress address, ConstContainer buffer)
+    virtual int write(Address address, std::span<const uint8_t> buffer)
     {
-        int result;
-
-        if (!buffer.data() || buffer.empty())
+        if (buffer.empty())
             return -EINVAL;
 
-        std::lock_guard<Mutex> writeLock(writeMutex);
-
-        nextSequenceNumber(writeSequenceNumber);
-
-        for (uint8_t tries = 0; tries <= writeRetries; tries++) {
-            writeResult = -1;
-            if ((result = writeFrame(address, FrameData, writeSequenceNumber, buffer)) <= 0)
-                break;
-
-            if (writeTimeout == 0)
-                break;
-
-            for (uint16_t i = 0; i < writeTimeout; i++) {
-                result = writeResult;
-                if (result >= 0) {
-                    if (result == FrameNack)
-                        break;
-
-                    return buffer.size();
+        // Stop-and-wait: one I-frame at a time, so wait for a write in another thread first
+        int size {};
+        for (;;) {
+            {
+                std::lock_guard lock(m_mutex);
+                if (!m_writing) {
+                    size = m_link.encodeInformation(address, buffer, m_writeBuffer);
+                    if (size < 0)
+                        return size;
+                    m_writing = true;
+                    m_writeEvent = Event::None;
+                    break;
                 }
-
-                sleepMilliseconds(1);
             }
-
-            result = -ETIME;
+            sleepMilliseconds(1);
         }
 
+        const auto encoded { std::span<const uint8_t>(m_writeBuffer).first(static_cast<size_t>(size)) };
+        int result { -ETIME };
+        for (uint8_t tries = 0; tries <= m_writeRetries; tries++) {
+            if (const auto written { transportWrite(encoded) }; written <= 0) {
+                result = written;
+                break;
+            }
+
+            if (m_writeTimeout == 0) {
+                result = static_cast<int>(buffer.size());
+                break;
+            }
+
+            if (const auto event { waitForWriteEvent() }; event == Event::Acknowledged) {
+                result = static_cast<int>(buffer.size());
+                break;
+            }
+        }
+
+        std::lock_guard lock(m_mutex);
+        m_link.release();
+        m_writing = false;
         return result;
     }
 
@@ -284,349 +687,73 @@ public:
     //! @param address Address of the receiver
     //! @param buffer Buffer storing the data to be sent
     //! @return The number of bytes sent if positive or an error code from <cerrno>
-    virtual int writeUnnumbered(TransportAddress address, ConstContainer buffer)
+    virtual int writeUnnumbered(Address address, std::span<const uint8_t> buffer)
     {
-        int result;
-
-        if (!buffer.data() || buffer.empty())
-            return -EINVAL;
-
-        std::lock_guard<Mutex> writeLock(writeMutex);
-
-        if ((result = writeFrame(address, FrameUnnumbered, 0, buffer)) <= 0)
-            return result;
-
-        return buffer.size();
+        // Encoded on the stack would need the largest frame size there: wait for the buffer
+        // instead (UI frames are short-lived, written without waiting for an ACK)
+        for (;;) {
+            {
+                std::lock_guard lock(m_mutex);
+                if (!m_writing) {
+                    const auto size { Link<>::encodeUnnumbered(address, buffer, m_writeBuffer) };
+                    if (size < 0)
+                        return size;
+                    const auto written { m_transportWrite(std::span<const uint8_t>(m_writeBuffer).first(static_cast<size_t>(size))) };
+                    return written <= 0 ? written : static_cast<int>(buffer.size());
+                }
+            }
+            sleepMilliseconds(1);
+        }
     }
 
-    //! @brief Closes the reading
+    //! @brief Makes read() return after the frame it decodes
     virtual void close()
     {
-        stopped = true;
+        m_stopped = true;
     }
 
 protected:
-    enum Frame {
-        FrameData,
-        FrameAck,
-        FrameNack,
-        FrameUnnumbered,
-    };
+    using Event = Link<>::Event;
 
-    enum Control {
-        ControlSFrameBit,
-        ControlSendSeqNumberBit,
-        ControlSFrameTypeBit,
-        ControlSFrameTypeBit2,
-        ControlPollBit,
-        ControlReceiveSeqNumberBit,
-    };
-
-    enum ControlType {
-        ControlTypeReceiveReady,
-        ControlTypeReceiveNotReady,
-        ControlTypeReject,
-        ControlTypeSelectiveReject,
-    };
-
-    // Helper to increment 3 bit sequence numbers
-    void nextSequenceNumber(uint8_t& val) const
+    Event receive(DecodeResult result, const Frame& frame)
     {
-        val = (val >= 7 ? 0 : val + 1);
+        std::lock_guard lock(m_mutex);
+        return m_link.receive(result, frame, m_transportWrite);
     }
 
-    template <typename T>
-    struct span {
-        constexpr span(std::span<T> span)
-            : m_span(span)
-            , itr(span.begin())
-        {
-        }
-
-        constexpr bool push_back(const T& value)
-        {
-            if (itr < m_span.end()) {
-                *itr++ = value;
-                return true;
-            }
-            return false;
-        }
-
-        constexpr size_t size()
-        {
-            return std::distance(m_span.begin(), itr);
-        }
-
-        std::span<T> m_span;
-        typename std::span<T>::iterator itr;
-    };
-
-    int encode(TransportAddress address, Frame& frame, uint8_t& sequenceNumber, ConstContainer source, Hdlcpp::span<uint8_t> destination)
+    int transportWrite(std::span<const uint8_t> data)
     {
-        uint8_t value = 0;
-        uint16_t i, fcs16Value = Fcs16InitValue;
-
-        if (!destination.push_back(FlagSequence))
-            return -EINVAL;
-
-        fcs16Value = fcs16(fcs16Value, address);
-        if (escape(address, destination) < 0)
-            return -EINVAL;
-
-        value = encodeControlByte(frame, sequenceNumber);
-        fcs16Value = fcs16(fcs16Value, value);
-        if (escape(value, destination) < 0)
-            return -EINVAL;
-
-        if ((frame == FrameData) || (frame == FrameUnnumbered)) {
-            if (!source.data() || source.empty())
-                return -EINVAL;
-
-            for (const auto& byte : source) {
-                fcs16Value = fcs16(fcs16Value, byte);
-                if (escape(byte, destination) < 0)
-                    return -EINVAL;
-            }
-        }
-
-        // Invert the FCS value accordingly to the specification
-        fcs16Value ^= 0xFFFF;
-
-        for (i = 0; i < sizeof(fcs16Value); i++) {
-            value = ((fcs16Value >> (8 * i)) & 0xFF);
-            if (escape(value, destination) < 0)
-                return -EINVAL;
-        }
-
-        if (!destination.push_back(FlagSequence))
-            return -EINVAL;
-
-        return destination.size();
+        std::lock_guard lock(m_mutex);
+        return m_transportWrite(data);
     }
 
-    int decode(TransportAddress& address, Frame& frame, uint8_t& sequenceNumber, const Container source, Container destination, uint16_t& discardBytes) const
+    Event waitForWriteEvent()
     {
-        uint8_t value = 0;
-        bool controlEscape = false;
-        bool destinationOverflow = false;
-        uint16_t i, fcs16Value = Fcs16InitValue, sourceSize = source.size();
-        int result = -1, frameStartIndex = -1, frameStopIndex = -1, destinationIndex = 0;
-
-        if (!destination.data() || destination.empty())
-            return -EINVAL;
-
-        for (i = 0; i < sourceSize; i++) {
-            // First find the start flag sequence
-            if (frameStartIndex < 0) {
-                if (source[i] == FlagSequence) {
-                    // Check if an additional flag sequence byte is present
-                    if ((i < (sourceSize - 1)) && (source[i + 1] == FlagSequence)) {
-                        // Just loop again to silently discard it (accordingly to HDLC)
-                        continue;
-                    }
-
-                    frameStartIndex = i;
-                }
-            } else {
-                if (source[i] == FlagSequence) {
-                    // Check for end flag sequence
-                    if (((i < (sourceSize - 1)) && (source[i + 1] == FlagSequence)) || ((frameStartIndex + 1) == i)) {
-                        // Just loop again to silently discard it (accordingly to HDLC)
-                        continue;
-                    }
-
-                    frameStopIndex = i;
-                    break;
-                } else if (source[i] == ControlEscape) { // FIXME: Addressing with "ControlEscape" will not work
-                    controlEscape = true;
-                } else {
-                    if (controlEscape) {
-                        controlEscape = false;
-                        value = source[i] ^ 0x20;
-                    } else {
-                        value = source[i];
-                    }
-
-                    fcs16Value = fcs16(fcs16Value, value);
-                    const int addressByteIndex = frameStartIndex + 1;
-                    const int controlByteIndex = frameStartIndex + 2;
-
-                    // Flag; Address; Control; Data ..
-                    if (i == addressByteIndex) {
-                        address = value;
-                    } else if (i == controlByteIndex) {
-                        decodeControlByte(value, frame, sequenceNumber);
-                    } else if (i > controlByteIndex) {
-                        if (static_cast<size_t>(destinationIndex) < destination.size())
-                            destination[destinationIndex++] = value;
-                        else
-                            destinationOverflow = true;
-                    }
-                }
-            }
+        for (uint16_t i = 0; i < m_writeTimeout; i++) {
+            if (const auto event { m_writeEvent.exchange(Event::None) }; event != Event::None)
+                return event;
+            sleepMilliseconds(1);
         }
 
-        // Check for invalid frame (no start or end flag sequence)
-        if ((frameStartIndex < 0) || (frameStopIndex < 0)) {
-            discardBytes = 0;
-            result = -ENOMSG;
-        } else {
-            // A frame is at least 4 bytes in size and has a valid FCS value
-            if (destinationOverflow) {
-                // Dropped: the frame doesn't fit the destination
-                result = -EMSGSIZE;
-            } else if ((frameStopIndex >= (frameStartIndex + 4)) && (fcs16Value == Fcs16GoodValue)) {
-                result = destinationIndex - sizeof(fcs16Value);
-            } else {
-                result = -EIO;
-            }
-
-            discardBytes = i;
-        }
-
-        return result;
+        return Event::None;
     }
 
-    int writeFrame(TransportAddress address, Frame frame, uint8_t sequenceNumber, ConstContainer data)
-    {
-        std::lock_guard<Mutex> writeLock(writeFrameMutex);
+    // Read buffer of the transport: the decoder needs no more, it keeps its state between reads
+    static constexpr size_t ReadChunkSize { 32 };
 
-        int result;
-
-        if ((result = encode(address, frame, sequenceNumber, data, { writeBuffer })) < 0)
-            return result;
-
-        return transportWrite(std::span(writeBuffer).first(result));
-    }
-
-    int escape(uint8_t value, Hdlcpp::span<uint8_t>& destination) const
-    {
-        if ((value == FlagSequence) || (value == ControlEscape)) {
-            if (!destination.push_back(ControlEscape))
-                return -EINVAL;
-            value ^= 0x20;
-        }
-
-        if (!destination.push_back(value))
-            return -EINVAL;
-
-        return 0;
-    }
-
-    static uint8_t encodeControlByte(Frame frame, uint8_t sequenceNumber)
-    {
-        uint8_t value = 0;
-
-        // For details see: https://en.wikipedia.org/wiki/High-Level_Data_Link_Control
-        switch (frame) {
-        case FrameData:
-            // Create the HDLC I-frame control byte with Poll bit set
-            value |= (sequenceNumber << ControlSendSeqNumberBit);
-            value |= (1 << ControlPollBit);
-            break;
-        case FrameAck:
-            // Create the HDLC Receive Ready S-frame control byte with Poll bit cleared
-            value |= (sequenceNumber << ControlReceiveSeqNumberBit);
-            value |= (1 << ControlSFrameBit);
-            break;
-        case FrameNack:
-            // Create the HDLC Receive Ready S-frame control byte with Poll bit cleared
-            value |= (sequenceNumber << ControlReceiveSeqNumberBit);
-            value |= (ControlTypeReject << ControlSFrameTypeBit);
-            value |= (1 << ControlSFrameBit);
-            break;
-        case FrameUnnumbered:
-            // Create the HDLC UI (U-frame) control byte with Poll bit cleared
-            value = ControlUnnumberedInformation;
-            break;
-        }
-
-        return value;
-    }
-
-    static void decodeControlByte(uint8_t value, Frame& frame, uint8_t& sequenceNumber)
-    {
-        // Check if the frame is a U-frame (both low bits set), of which only UI is supported
-        if ((value & ControlUFrameMask) == ControlUFrameMask) {
-            frame = ((value & ~(1 << ControlPollBit)) == ControlUnnumberedInformation) ? FrameUnnumbered : FrameNack;
-            sequenceNumber = 0;
-        } else if ((value >> ControlSFrameBit) & 0x1) {
-            // Check if S-frame type is a Receive Ready (ACK)
-            if (((value >> ControlSFrameTypeBit) & 0x3) == ControlTypeReceiveReady) {
-                frame = FrameAck;
-            } else {
-                // Assume it is an NACK since Receive Not Ready and Selective Reject are not supported
-                frame = FrameNack;
-            }
-
-            // Add the 3-bit receive sequence number from the S-frame
-            sequenceNumber = (value >> ControlReceiveSeqNumberBit) & 0x7;
-        } else {
-            // It must be an I-frame so add the 3-bit send sequence number (receive sequence number is not used)
-            frame = FrameData;
-            sequenceNumber = (value >> ControlSendSeqNumberBit) & 0x7;
-        }
-    }
-
-    static uint16_t fcs16(uint16_t fcs16Value, uint8_t value)
-    {
-        static constexpr uint16_t fcs16ValueTable[256] = { 0x0000, 0x1189, 0x2312, 0x329b,
-            0x4624, 0x57ad, 0x6536, 0x74bf, 0x8c48, 0x9dc1, 0xaf5a, 0xbed3, 0xca6c,
-            0xdbe5, 0xe97e, 0xf8f7, 0x1081, 0x0108, 0x3393, 0x221a, 0x56a5, 0x472c,
-            0x75b7, 0x643e, 0x9cc9, 0x8d40, 0xbfdb, 0xae52, 0xdaed, 0xcb64, 0xf9ff,
-            0xe876, 0x2102, 0x308b, 0x0210, 0x1399, 0x6726, 0x76af, 0x4434, 0x55bd,
-            0xad4a, 0xbcc3, 0x8e58, 0x9fd1, 0xeb6e, 0xfae7, 0xc87c, 0xd9f5, 0x3183,
-            0x200a, 0x1291, 0x0318, 0x77a7, 0x662e, 0x54b5, 0x453c, 0xbdcb, 0xac42,
-            0x9ed9, 0x8f50, 0xfbef, 0xea66, 0xd8fd, 0xc974, 0x4204, 0x538d, 0x6116,
-            0x709f, 0x0420, 0x15a9, 0x2732, 0x36bb, 0xce4c, 0xdfc5, 0xed5e, 0xfcd7,
-            0x8868, 0x99e1, 0xab7a, 0xbaf3, 0x5285, 0x430c, 0x7197, 0x601e, 0x14a1,
-            0x0528, 0x37b3, 0x263a, 0xdecd, 0xcf44, 0xfddf, 0xec56, 0x98e9, 0x8960,
-            0xbbfb, 0xaa72, 0x6306, 0x728f, 0x4014, 0x519d, 0x2522, 0x34ab, 0x0630,
-            0x17b9, 0xef4e, 0xfec7, 0xcc5c, 0xddd5, 0xa96a, 0xb8e3, 0x8a78, 0x9bf1,
-            0x7387, 0x620e, 0x5095, 0x411c, 0x35a3, 0x242a, 0x16b1, 0x0738, 0xffcf,
-            0xee46, 0xdcdd, 0xcd54, 0xb9eb, 0xa862, 0x9af9, 0x8b70, 0x8408, 0x9581,
-            0xa71a, 0xb693, 0xc22c, 0xd3a5, 0xe13e, 0xf0b7, 0x0840, 0x19c9, 0x2b52,
-            0x3adb, 0x4e64, 0x5fed, 0x6d76, 0x7cff, 0x9489, 0x8500, 0xb79b, 0xa612,
-            0xd2ad, 0xc324, 0xf1bf, 0xe036, 0x18c1, 0x0948, 0x3bd3, 0x2a5a, 0x5ee5,
-            0x4f6c, 0x7df7, 0x6c7e, 0xa50a, 0xb483, 0x8618, 0x9791, 0xe32e, 0xf2a7,
-            0xc03c, 0xd1b5, 0x2942, 0x38cb, 0x0a50, 0x1bd9, 0x6f66, 0x7eef, 0x4c74,
-            0x5dfd, 0xb58b, 0xa402, 0x9699, 0x8710, 0xf3af, 0xe226, 0xd0bd, 0xc134,
-            0x39c3, 0x284a, 0x1ad1, 0x0b58, 0x7fe7, 0x6e6e, 0x5cf5, 0x4d7c, 0xc60c,
-            0xd785, 0xe51e, 0xf497, 0x8028, 0x91a1, 0xa33a, 0xb2b3, 0x4a44, 0x5bcd,
-            0x6956, 0x78df, 0x0c60, 0x1de9, 0x2f72, 0x3efb, 0xd68d, 0xc704, 0xf59f,
-            0xe416, 0x90a9, 0x8120, 0xb3bb, 0xa232, 0x5ac5, 0x4b4c, 0x79d7, 0x685e,
-            0x1ce1, 0x0d68, 0x3ff3, 0x2e7a, 0xe70e, 0xf687, 0xc41c, 0xd595, 0xa12a,
-            0xb0a3, 0x8238, 0x93b1, 0x6b46, 0x7acf, 0x4854, 0x59dd, 0x2d62, 0x3ceb,
-            0x0e70, 0x1ff9, 0xf78f, 0xe606, 0xd49d, 0xc514, 0xb1ab, 0xa022, 0x92b9,
-            0x8330, 0x7bc7, 0x6a4e, 0x58d5, 0x495c, 0x3de3, 0x2c6a, 0x1ef1, 0x0f78 };
-
-        return (fcs16Value >> 8) ^ fcs16ValueTable[(fcs16Value ^ value) & 0xff];
-    }
-
-    static constexpr uint16_t Fcs16InitValue = 0xffff;
-    static constexpr uint16_t Fcs16GoodValue = 0xf0b8;
-    static constexpr uint8_t FlagSequence = 0x7e;
-    static constexpr uint8_t ControlEscape = 0x7d;
-    static constexpr uint8_t ControlUFrameMask = 0x03;
-    static constexpr uint8_t ControlUnnumberedInformation = 0x03;
-
-    // Whenever writeMutex and writeFrameMutex both needs to be locked from the
-    // same thread, writeMutex must be locked first.
-    Mutex writeMutex;
-    Mutex writeFrameMutex;
-
-    TransportRead transportRead;
-    TransportWrite transportWrite;
-    Buffer<uint8_t> readBuffer;
-    Container writeBuffer;
-    Frame readFrame;
-    uint16_t writeTimeout;
-    uint8_t writeRetries;
-    uint8_t readSequenceNumber { 0 };
-    uint8_t lastReadSequenceNumber { 0xFF }; // initially something invalid (3 bit value)
-    uint8_t writeSequenceNumber { 0 };
-    std::atomic<int> writeResult { -1 };
-    std::atomic<bool> stopped { false };
+    Mutex m_mutex;
+    TransportRead m_transportRead;
+    TransportWrite m_transportWrite;
+    Decoder m_decoder;
+    Link<> m_link;
+    std::span<uint8_t> m_writeBuffer;
+    std::array<uint8_t, ReadChunkSize> m_readChunk {};
+    std::span<const uint8_t> m_pending {};
+    uint16_t m_writeTimeout;
+    uint8_t m_writeRetries;
+    bool m_writing { false };
+    std::atomic<Event> m_writeEvent { Event::None };
+    std::atomic<bool> m_stopped { false };
 };
 
 } // namespace Hdlcpp
