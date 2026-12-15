@@ -10,7 +10,8 @@ target_include_directories(${PROJECT_NAME}
 
 install(TARGETS ${PROJECT_NAME} EXPORT ${PROJECT_NAME})
 
-install(FILES include/Hdlcpp.hpp include/HdlcppPlatform.hpp include/HdlcppStd.hpp include/HdlcppZephyr.hpp
+install(FILES include/Hdlcpp.hpp include/HdlcppBlocking.hpp include/HdlcppDecoder.hpp include/HdlcppEncode.hpp
+    include/HdlcppFrame.hpp include/HdlcppLink.hpp include/HdlcppPlatform.hpp include/HdlcppStd.hpp include/HdlcppZephyr.hpp
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/hdlcpp)
 
 install(EXPORT ${PROJECT_NAME}
