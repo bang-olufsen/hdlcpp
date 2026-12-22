@@ -393,3 +393,12 @@ The build setup is configured to be run from the given Docker Container. Tested 
 * Run `./build.sh -h` to see build options.
 
 NOTE: If using remote-containers for ie. VSCode you can open the folder in the container automatically (see `.devcontainer`).
+
+### Sanitizers and fuzzing
+
+These run on Ubuntu 24.04, and on CI for every pull request:
+
+* `scripts/sanitizers.sh [address,undefined|thread]`: the unit tests with AddressSanitizer and UndefinedBehaviorSanitizer (default), or ThreadSanitizer.
+* `scripts/fuzz.sh [seconds]`: builds `fuzz/FuzzHdlcpp.cpp` with clang and libFuzzer (`libclang-rt-18-dev`) and runs it (default 60 s). It fuzzes the `Decoder`, encode/decode round trips, and a `Link<Mode::Chunked>` and `Link<Mode::Buffered>` over lossy channels, checking that data arrives intact, in order and at most once. Crashes are written to `.build-fuzz/artifacts`.
+
+CI fuzzes for 1 minute. For a longer run, start the `fuzz` workflow by hand and give the seconds.
