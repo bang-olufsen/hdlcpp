@@ -328,3 +328,12 @@ scripts/build_x86.sh   # Builds and installs hdlcpp and the tests
 scripts/run_tests.sh   # Runs the unit tests
 scripts/coverage.sh    # Line coverage, needs lcov
 ```
+
+### Sanitizers and fuzzing
+
+These run in the build image or on Ubuntu 24.04, and on CI for every pull request:
+
+* `scripts/sanitizers.sh [address,undefined|thread]`: the unit tests with AddressSanitizer and UndefinedBehaviorSanitizer (default), or ThreadSanitizer.
+* `scripts/fuzz.sh [seconds]`: builds `fuzz/FuzzHdlcpp.cpp` with clang and libFuzzer (`libclang-rt-18-dev`) and runs it (default 60 s). It fuzzes the `Decoder`, encode/decode round trips, and two `Hdlcpp` (a small and a full-size chunk) over lossy channels, resending lost frames, checking that data arrives intact, in order and at most once. Crashes are written to `.build-fuzz/artifacts`.
+
+CI fuzzes for 1 minute. For a longer run, start the `fuzz` workflow by hand and give the seconds.
