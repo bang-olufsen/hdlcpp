@@ -34,3 +34,17 @@ jobs:
         flags: unit-tests
         name: hdlcpp
 
+  sanitizers:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizers: [ "address,undefined", "thread" ]
+    steps:
+    - uses: actions/checkout@v4
+    - name: Allow ThreadSanitizer's memory layout
+      if: matrix.sanitizers == 'thread'
+      # The runner's kernel randomizes mmap more than ThreadSanitizer supports
+      run: sudo sysctl vm.mmap_rnd_bits=28
+    - name: Build and run unit tests with ${{ matrix.sanitizers }}
+      run: scripts/sanitizers.sh ${{ matrix.sanitizers }}

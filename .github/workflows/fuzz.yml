@@ -1,0 +1,35 @@
+name: fuzz
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Fuzzing time in seconds
+        required: true
+        default: "60"
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install libFuzzer
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-rt-18-dev
+    - name: Restore corpus
+      uses: actions/cache@v4
+      with:
+        path: .build-fuzz/corpus
+        key: fuzz-corpus-${{ github.run_id }}
+        restore-keys: fuzz-corpus-
+    - name: Fuzz
+      env:
+        FUZZ_SECONDS: ${{ inputs.seconds || '60' }}
+        CXX: clang++-18
+      run: scripts/fuzz.sh "$FUZZ_SECONDS"
+    - name: Upload crashes
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: fuzz-artifacts
+        path: .build-fuzz/artifacts
