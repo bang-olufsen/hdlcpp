@@ -3,7 +3,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/CPM.cmake)
 CPMAddPackage(
     NAME Catch2
     GIT_REPOSITORY https://github.com/catchorg/Catch2
-    VERSION 2.4.0
+    VERSION 2.13.10
     SOURCE_DIR ../src/external/Catch2
     DOWNLOAD_ONLY True
 )
