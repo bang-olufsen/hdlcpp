@@ -5,17 +5,17 @@ env:
 
 on:
   workflow_dispatch:
+  # Every pull request, also those stacked on another branch
   pull_request:
-    branches:
-      - master
 
 jobs:
   unit-tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container:
-      image: audiostreamingplatform/hdlcpp:1.1
+      # Built with scripts/build_buildenv.sh, also used by scripts/docker_shell.sh
+      image: audiostreamingplatform/hdlcpp:2.0
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v4
       with:
         fetch-depth: 0
     - name: Build for x86
@@ -30,3 +30,4 @@ jobs:
         files: .build-x86/coverage.xml
         flags: unit-tests
         name: hdlcpp
+

@@ -1,44 +1,32 @@
-FROM ubuntu:focal
+FROM ubuntu:24.04
 
 ENV USER=user
 
 RUN apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    software-properties-common \
-    apt-transport-https \
-    locales \
-    apt-utils \
     build-essential \
-    cmake \
+    ca-certificates \
     ccache \
-    git \
-    ssh \
+    clang-18 \
+    cmake \
     file \
-    sudo \
-    libboost-test-dev \
-    gcc \
-    g++ \
-    gcc-10 \
-    g++-10 \
-    gcc-multilib \
-    g++-multilib \
     gdb \
+    git \
     lcov \
-    python3.8 \
-    python3.8-dev \
-    python3.8-distutils \
-    && update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-10 80 --slave /usr/bin/g++ g++ /usr/bin/g++-10 --slave /usr/bin/gcov gcov /usr/bin/gcov-10 \
+    libboost-dev \
+    libclang-rt-18-dev \
+    locales \
+    python3 \
+    python3-dev \
+    sudo \
     && apt-get clean \
-    && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/*
 
-RUN useradd -s /bin/bash $USER
-RUN usermod -a -G sudo $USER
-RUN echo "$USER ALL=(root) NOPASSWD:ALL" > /etc/sudoers.d/$USER
-RUN chmod 0440 /etc/sudoers.d/$USER
-RUN chown -R $USER:$USER /root
-RUN chmod 755 /root
+# The ubuntu image has a user with UID 1000 already: rename it, so files written to mounted
+# folders belong to the host user (usually UID 1000 too)
+RUN usermod -l $USER -d /home/$USER -m ubuntu \
+    && groupmod -n $USER ubuntu \
+    && echo "$USER ALL=(root) NOPASSWD:ALL" > /etc/sudoers.d/$USER \
+    && chmod 0440 /etc/sudoers.d/$USER
 
 RUN locale-gen en_US.UTF-8
-RUN rm -f .bash_history
