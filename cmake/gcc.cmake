@@ -10,6 +10,8 @@ set(COMMON_FLAGS
     -Wextra
     -Werror
     -coverage
+    # The tests run threads: atomic counters keep lcov from rejecting raced (negative) counts
+    -fprofile-update=atomic
     -O0
 )
 
