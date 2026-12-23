@@ -1,0 +1,43 @@
+# Copyright (c) 2020 Bang & Olufsen a/s
+# SPDX-License-Identifier: MIT
+
+config HDLCPP
+	bool "hdlcpp HDLC framing"
+	depends on CPP
+	depends on STD_CPP_VERSION >= 202002
+	# <span>, <array> and <algorithm> are not in the minimal C++ library
+	select REQUIRES_FULL_LIBCPP
+	help
+	  Header-only HDLC framing (hdlcpp), to use in one of three ways:
+
+	  - Hdlcpp::Link<Hdlcpp::Mode::Chunked>: non-blocking, no write
+	    buffer, no retransmission.
+	  - Hdlcpp::Link<Hdlcpp::Mode::Buffered>: non-blocking, keeps the
+	    outstanding frame and retransmits it.
+	  - Hdlcpp::Blocking: blocking read()/write() for threads, see
+	    HDLCPP_BLOCKING.
+
+	  A Link does no I/O, takes no locks, doesn't allocate and doesn't
+	  block. Both link modes are always available: pick one per instance.
+
+if HDLCPP
+
+config HDLCPP_MAX_ADDRESSES
+	int "Default number of addresses a link keeps sequence numbers for"
+	default 8
+	range 1 256
+	help
+	  Every address is its own data link connection, with its own
+	  sequence numbers (4 bytes each). When more addresses are used,
+	  duplicates of the least recently added one are not detected.
+	  This is the default of the MaxAddresses template argument of
+	  Hdlcpp::Link and Hdlcpp::Blocking, which can set it per instance.
+
+config HDLCPP_BLOCKING
+	bool "Blocking read()/write() (Hdlcpp::Blocking)"
+	help
+	  The blocking wrapper on top of Link<Mode::Buffered>, for a reader
+	  thread and writer threads. It uses std::function, a k_mutex and
+	  k_msleep(). Code running on a work queue uses a Link instead.
+
+endif # HDLCPP
