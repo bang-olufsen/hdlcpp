@@ -5,19 +5,22 @@ env:
 
 on:
   workflow_dispatch:
+  # Every pull request, also those stacked on another branch
   pull_request:
-    branches:
-      - master
 
 jobs:
   unit-tests:
-    runs-on: ubuntu-latest
-    container:
-      image: audiostreamingplatform/hdlcpp:1.1
+    runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v4
       with:
         fetch-depth: 0
+    - uses: actions/setup-python@v5
+      with:
+        # pybind11 2.9 doesn't support Python 3.12
+        python-version: "3.11"
+    - name: Install Boost (for turtle) and lcov
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libboost-dev lcov
     - name: Build for x86
       run: scripts/build_x86.sh
     - name: Run unit tests
@@ -30,3 +33,4 @@ jobs:
         files: .build-x86/coverage.xml
         flags: unit-tests
         name: hdlcpp
+
