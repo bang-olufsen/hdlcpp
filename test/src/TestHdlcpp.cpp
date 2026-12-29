@@ -699,13 +699,14 @@ TEST_CASE("link buffered", "[core][buffered]")
     }
 }
 
+template <Hdlcpp::Mode LinkMode>
 class HdlcppFixture {
     static constexpr uint16_t bufferSize = 64;
 
 public:
     HdlcppFixture()
     {
-        hdlcpp = std::make_shared<Hdlcpp::Blocking<>>(
+        hdlcpp = std::make_shared<Hdlcpp::Blocking<LinkMode>>(
             [this](std::span<uint8_t> buffer) { return transportRead(buffer); },
             [this](std::span<const uint8_t> buffer) { return transportWrite(buffer); },
             hdlcppReadBuffer,
@@ -731,7 +732,7 @@ public:
         return static_cast<int>(writeBuffer.size());
     }
 
-    std::shared_ptr<Hdlcpp::Blocking<>> hdlcpp;
+    std::shared_ptr<Hdlcpp::Blocking<LinkMode>> hdlcpp;
     std::array<uint8_t, bufferSize> hdlcppReadBuffer {};
     std::array<uint8_t, Hdlcpp::encodedSizeMax(bufferSize)> hdlcppWriteBuffer {};
     std::vector<uint8_t> readBuffer;
@@ -739,8 +740,15 @@ public:
     uint8_t dataBuffer[10];
 };
 
-TEST_CASE_METHOD(HdlcppFixture, "hdlcpp", "[blocking]")
+template <Hdlcpp::Mode LinkMode>
+void testBlocking()
 {
+    HdlcppFixture<LinkMode> fixture;
+    auto& hdlcpp { fixture.hdlcpp };
+    auto& readBuffer { fixture.readBuffer };
+    auto& writeBuffer { fixture.writeBuffer };
+    auto& dataBuffer { fixture.dataBuffer };
+
     SECTION("Write with invalid input")
     {
         CHECK(hdlcpp->write(Hdlcpp::AddressBroadcast, { dataBuffer, 0 }) == -EINVAL);
@@ -870,7 +878,8 @@ TEST_CASE_METHOD(HdlcppFixture, "hdlcpp", "[blocking]")
     }
 }
 
-TEST_CASE("hdlcpp transport and buffer errors", "[blocking]")
+template <Hdlcpp::Mode LinkMode>
+void testTransportErrors()
 {
     std::vector<int> readResults;
     std::vector<uint8_t> readData;
@@ -879,7 +888,7 @@ TEST_CASE("hdlcpp transport and buffer errors", "[blocking]")
 
     std::array<uint8_t, 4> readBuffer {};
     std::array<uint8_t, Hdlcpp::encodedSizeMax(2)> writeBuffer {};
-    Hdlcpp::Blocking<> hdlcpp {
+    Hdlcpp::Blocking<LinkMode> hdlcpp {
         [&](std::span<uint8_t> buffer) {
             const auto result { readResults.empty() ? 0 : readResults.front() };
             if (!readResults.empty())
@@ -937,15 +946,33 @@ TEST_CASE("hdlcpp transport and buffer errors", "[blocking]")
         }
     }
 
-    SECTION("Writes too large for the write buffer")
-    {
-        // Fits encodedSizeMax(2) unless escaped
-        std::fill_n(data, 6, Hdlcpp::FlagSequence);
-        CHECK(hdlcpp.write(0x01, { data, 6 }) == -EMSGSIZE);
-        CHECK(hdlcpp.writeUnnumbered(0x01, { data, 6 }) == -EMSGSIZE);
-        CHECK(written.empty());
-        // The failed write left nothing outstanding
-        CHECK(hdlcpp.writeUnnumbered(0x01, { data, 2 }) == 2);
+    // Fits encodedSizeMax(2) unless escaped
+    std::fill_n(data, 6, Hdlcpp::FlagSequence);
+    if constexpr (LinkMode == Hdlcpp::Mode::Buffered) {
+        SECTION("Writes too large for the write buffer")
+        {
+            CHECK(hdlcpp.write(0x01, { data, 6 }) == -EMSGSIZE);
+            CHECK(hdlcpp.writeUnnumbered(0x01, { data, 6 }) == -EMSGSIZE);
+            CHECK(written.empty());
+            // The failed write left nothing outstanding
+            CHECK(hdlcpp.writeUnnumbered(0x01, { data, 2 }) == 2);
+        }
+    } else {
+        SECTION("Writes of any size go through the chunk, retransmissions too")
+        {
+            CHECK(hdlcpp.write(0x01, { data, 6 }) == -ETIME);
+            CHECK(hdlcpp.writeUnnumbered(0x01, { data, 6 }) == 6);
+
+            std::vector<uint8_t> bytes;
+            for (const auto& part : written)
+                bytes.insert(bytes.end(), part.begin(), part.end());
+            DecodeAll decode;
+            decode.push(bytes);
+            REQUIRE(decode.frames.size() == 4); // The I-frame 3 times, the UI frame
+            for (const auto& payload : decode.payloads)
+                CHECK(payload == std::vector<uint8_t>(6, Hdlcpp::FlagSequence));
+            CHECK(decode.frames[0].sequenceNumber == decode.frames[2].sequenceNumber);
+        }
     }
 
     SECTION("Transport write errors are returned without retries")
@@ -971,12 +998,13 @@ TEST_CASE("hdlcpp transport and buffer errors", "[blocking]")
     }
 }
 
-TEST_CASE("hdlcpp without write timeout", "[blocking]")
+template <Hdlcpp::Mode LinkMode>
+void testWithoutWriteTimeout()
 {
     std::vector<std::vector<uint8_t>> written;
     std::array<uint8_t, 4> readBuffer {};
     std::array<uint8_t, Hdlcpp::encodedSizeMax(4)> writeBuffer {};
-    const auto hdlcpp { std::make_unique<Hdlcpp::Blocking<>>(
+    const auto hdlcpp { std::make_unique<Hdlcpp::Blocking<LinkMode>>(
         [](std::span<uint8_t>) { return 0; },
         [&](std::span<const uint8_t> buffer) {
             written.emplace_back(buffer.begin(), buffer.end());
@@ -1045,7 +1073,9 @@ private:
     std::uniform_real_distribution<double> m_distribution { 0, 1 };
 };
 
-// A Hdlcpp instance with its own reader thread, collecting what it receives
+// A Hdlcpp instance with its own reader thread, collecting what it receives. A chunked one writes
+// its frames in pieces, interleaved with the ACKs of its reader.
+template <Hdlcpp::Mode LinkMode>
 class Station {
 public:
     Station(Pipe& in, Pipe& out, uint16_t writeTimeout, uint8_t writeRetries)
@@ -1072,7 +1102,7 @@ public:
         }
     }
 
-    Hdlcpp::Blocking<>& hdlcpp()
+    Hdlcpp::Blocking<LinkMode>& hdlcpp()
     {
         return m_hdlcpp;
     }
@@ -1100,8 +1130,8 @@ private:
     }
 
     std::array<uint8_t, 16> m_readBuffer {};
-    std::array<uint8_t, Hdlcpp::encodedSizeMax(16)> m_writeBuffer {};
-    Hdlcpp::Blocking<> m_hdlcpp;
+    std::array<uint8_t, (LinkMode == Hdlcpp::Mode::Buffered) ? Hdlcpp::encodedSizeMax(16) : 4> m_writeBuffer {};
+    Hdlcpp::Blocking<LinkMode> m_hdlcpp;
     std::mutex m_mutex;
     std::map<Hdlcpp::Address, std::vector<std::vector<uint8_t>>> m_received;
     std::atomic<bool> m_stopping { false };
@@ -1115,11 +1145,12 @@ std::vector<uint8_t> message(uint8_t writer, uint16_t index)
 
 } // namespace
 
-TEST_CASE("hdlcpp between two threads", "[blocking][threads]")
+template <Hdlcpp::Mode LinkMode>
+void testBetweenTwoThreads()
 {
     Pipe aToB, bToA;
-    auto a { std::make_unique<Station>(bToA, aToB, 200, 3) };
-    auto b { std::make_unique<Station>(aToB, bToA, 200, 3) };
+    auto a { std::make_unique<Station<LinkMode>>(bToA, aToB, 200, 3) };
+    auto b { std::make_unique<Station<LinkMode>>(aToB, bToA, 200, 3) };
 
     const auto stop = [&] {
         aToB.close();
@@ -1206,15 +1237,16 @@ TEST_CASE("hdlcpp between two threads", "[blocking][threads]")
     }
 }
 
-TEST_CASE("hdlcpp over a corrupting link", "[blocking][threads]")
+template <Hdlcpp::Mode LinkMode>
+void testCorruptingLink()
 {
     // Corrupted data, ACK and NACK frames make the writer retransmit, and corrupted ACKs make the
     // receiver get duplicates: every message must still arrive once and in order
     Pipe aToB, bToA;
     aToB.corrupt(0.01);
     bToA.corrupt(0.01);
-    auto a { std::make_unique<Station>(bToA, aToB, 20, 50) };
-    auto b { std::make_unique<Station>(aToB, bToA, 20, 50) };
+    auto a { std::make_unique<Station<LinkMode>>(bToA, aToB, 20, 50) };
+    auto b { std::make_unique<Station<LinkMode>>(aToB, bToA, 20, 50) };
 
     constexpr uint16_t messages { 200 };
     std::vector<std::vector<uint8_t>> sent;
@@ -1247,7 +1279,8 @@ TEST_CASE("hdlcpp over a corrupting link", "[blocking][threads]")
         CHECK(received[i - 1] < received[i]);
 }
 
-TEST_CASE("hdlcpp with a scripted peer", "[blocking][threads]")
+template <Hdlcpp::Mode LinkMode>
+void testScriptedPeer()
 {
     // The peer answers every I-frame with the given S-frames, so the writer sees exactly them
     Pipe toPeer, fromPeer;
@@ -1257,7 +1290,7 @@ TEST_CASE("hdlcpp with a scripted peer", "[blocking][threads]")
 
     std::array<uint8_t, 16> readBuffer {};
     std::array<uint8_t, Hdlcpp::encodedSizeMax(16)> writeBuffer {};
-    Hdlcpp::Blocking<> hdlcpp {
+    Hdlcpp::Blocking<LinkMode> hdlcpp {
         [&](std::span<uint8_t> buffer) { return fromPeer.read(buffer); },
         [&](std::span<const uint8_t> buffer) {
             std::lock_guard lock(mutex);
@@ -1313,4 +1346,64 @@ TEST_CASE("hdlcpp with a scripted peer", "[blocking][threads]")
     fromPeer.close();
     hdlcpp.close();
     reader.join();
+}
+
+TEST_CASE("hdlcpp", "[blocking]")
+{
+    testBlocking<Hdlcpp::Mode::Buffered>();
+}
+
+TEST_CASE("hdlcpp chunked", "[blocking][chunked]")
+{
+    testBlocking<Hdlcpp::Mode::Chunked>();
+}
+
+TEST_CASE("hdlcpp transport and buffer errors", "[blocking]")
+{
+    testTransportErrors<Hdlcpp::Mode::Buffered>();
+}
+
+TEST_CASE("hdlcpp chunked transport and buffer errors", "[blocking][chunked]")
+{
+    testTransportErrors<Hdlcpp::Mode::Chunked>();
+}
+
+TEST_CASE("hdlcpp without write timeout", "[blocking]")
+{
+    testWithoutWriteTimeout<Hdlcpp::Mode::Buffered>();
+}
+
+TEST_CASE("hdlcpp chunked without write timeout", "[blocking][chunked]")
+{
+    testWithoutWriteTimeout<Hdlcpp::Mode::Chunked>();
+}
+
+TEST_CASE("hdlcpp between two threads", "[blocking][threads]")
+{
+    testBetweenTwoThreads<Hdlcpp::Mode::Buffered>();
+}
+
+TEST_CASE("hdlcpp chunked between two threads", "[blocking][chunked][threads]")
+{
+    testBetweenTwoThreads<Hdlcpp::Mode::Chunked>();
+}
+
+TEST_CASE("hdlcpp over a corrupting link", "[blocking][threads]")
+{
+    testCorruptingLink<Hdlcpp::Mode::Buffered>();
+}
+
+TEST_CASE("hdlcpp chunked over a corrupting link", "[blocking][chunked][threads]")
+{
+    testCorruptingLink<Hdlcpp::Mode::Chunked>();
+}
+
+TEST_CASE("hdlcpp with a scripted peer", "[blocking][threads]")
+{
+    testScriptedPeer<Hdlcpp::Mode::Buffered>();
+}
+
+TEST_CASE("hdlcpp chunked with a scripted peer", "[blocking][chunked][threads]")
+{
+    testScriptedPeer<Hdlcpp::Mode::Chunked>();
 }

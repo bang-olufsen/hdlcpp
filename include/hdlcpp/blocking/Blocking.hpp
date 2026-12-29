@@ -52,23 +52,29 @@ struct ReadResponse {
     Address address;
 };
 
-//! @brief Blocking read()/write() on top of Link<Mode::Buffered>, for one reader thread and
-//! writer threads
+//! @brief Blocking read()/write() on top of a Link, for one reader thread and writer threads
 //!
 //! read() is expected to run continuously in one thread, as it receives the ACKs write() waits
-//! for (and retransmits NACKed frames). One mutex guards the link and the transport writes, and is
-//! never held while waiting.
+//! for. One mutex guards the link and the transport writes, and is never held while waiting.
 //!
+//! Both modes behave the same: write() returns once the I-frame is ACKed, or -ETIME when it isn't
+//! after the retries (a NACK or timeout each). They differ in what holds the I-frame meanwhile:
+//! - Mode::Buffered: the write buffer, from which it is retransmitted (by the reader after a NACK)
+//! - Mode::Chunked: nothing but the caller's payload, valid until write() returns. write()
+//!   encodes it again through the chunk to retransmit, so no write buffer is needed.
+//!
+//! @tparam LinkMode Mode::Buffered or Mode::Chunked, see above
 //! @tparam MaxAddresses The addresses sequence numbers are kept for, see Link
-template <size_t MaxAddresses = HDLCPP_MAX_ADDRESSES>
+template <Mode LinkMode = Mode::Buffered, size_t MaxAddresses = HDLCPP_MAX_ADDRESSES>
 class Blocking {
 public:
-    using Link = ::Hdlcpp::Link<Mode::Buffered, MaxAddresses>;
+    using Link = ::Hdlcpp::Link<LinkMode, MaxAddresses>;
 
     //! @param read Reads from the transport layer (e.g. UART), may block
     //! @param write Writes to the transport layer (e.g. UART)
     //! @param readBuffer Holds the payload of a received frame: the largest payload expected
-    //! @param writeBuffer Holds an encoded frame: encodedSizeMax() of the largest payload sent
+    //! @param writeBuffer Mode::Buffered: holds an encoded frame, encodedSizeMax() of the largest
+    //! payload sent. Mode::Chunked: the chunk frames are encoded through (e.g. 64 bytes).
     //! @param writeTimeout The time in milliseconds to wait for an ACK/NACK, 0 to not wait
     //! @param writeRetries The number of retransmissions after a timeout or NACK
     Blocking(TransportRead read, TransportWrite write, std::span<uint8_t> readBuffer, std::span<uint8_t> writeBuffer,
@@ -76,8 +82,9 @@ public:
         : m_transportRead(std::move(read))
         , m_transportWrite(std::move(write))
         , m_decoder(readBuffer)
-        , m_link(writeBuffer, writeRetries)
+        , m_link(makeLink(writeBuffer, writeRetries))
         , m_writeTimeout(writeTimeout)
+        , m_writeRetries(writeRetries)
     {
     }
 
@@ -118,21 +125,15 @@ public:
                 result = (decodeResult == DecodeResult::Invalid) ? -EIO : (decodeResult == DecodeResult::Overflow) ? -EMSGSIZE
                                                                                                                    : 0;
 
-                switch (receive(decodeResult, frame)) {
-                case Event::Data:
-                    if (frame.payload.size() > buffer.size()) {
-                        result = -EMSGSIZE;
-                        break;
+                const auto event { receive(decodeResult, frame) };
+                if (event == Event::Data) {
+                    if (frame.payload.size() <= buffer.size()) {
+                        std::copy(frame.payload.begin(), frame.payload.end(), buffer.begin());
+                        return { static_cast<int>(frame.payload.size()), frame.address };
                     }
-                    std::copy(frame.payload.begin(), frame.payload.end(), buffer.begin());
-                    return { static_cast<int>(frame.payload.size()), frame.address };
-                case Event::Duplicate:
+                    result = -EMSGSIZE;
+                } else if (event == Event::Duplicate) {
                     return { 0, frame.address };
-                case Event::None:
-                case Event::Acknowledged:
-                case Event::Retransmitted:
-                case Event::Failed:
-                    break;
                 }
                 break;
             }
@@ -170,7 +171,7 @@ public:
             sleepMilliseconds(1);
         }
 
-        const auto result { waitForAcknowledge() ? static_cast<int>(buffer.size()) : -ETIME };
+        const auto result { waitForAcknowledge(buffer) ? static_cast<int>(buffer.size()) : -ETIME };
 
         std::lock_guard lock(m_mutex);
         m_link.release();
@@ -186,11 +187,12 @@ public:
     //! @return The number of bytes sent if positive or an error code from <cerrno>
     int writeUnnumbered(Address address, std::span<const uint8_t> buffer)
     {
-        // The frame is encoded into the write buffer, so wait for an outstanding I-frame
         for (;;) {
             {
                 std::lock_guard lock(m_mutex);
-                if (!m_writing) {
+                // A buffered link encodes it into the write buffer, so wait for an outstanding
+                // I-frame. The chunk is only used while the mutex is held.
+                if ((LinkMode == Mode::Chunked) || !m_writing) {
                     const auto size { m_link.sendUnnumbered(address, buffer, m_transportWrite) };
                     return (size <= 0) ? size : static_cast<int>(buffer.size());
                 }
@@ -208,36 +210,63 @@ public:
 private:
     using Event = typename Link::Event;
 
+    static Link makeLink(std::span<uint8_t> writeBuffer, [[maybe_unused]] uint8_t retries)
+    {
+        if constexpr (LinkMode == Mode::Buffered)
+            return Link { writeBuffer, retries };
+        else
+            return Link { writeBuffer };
+    }
+
+    //! @return Whether write() waits for the event of its I-frame
+    static constexpr bool isWriteEvent(Event event)
+    {
+        if constexpr (LinkMode == Mode::Buffered)
+            return (event == Event::Acknowledged) || (event == Event::Retransmitted) || (event == Event::Failed);
+        else
+            return (event == Event::Acknowledged) || (event == Event::Lost);
+    }
+
     Event receive(DecodeResult result, const Frame& frame)
     {
         std::lock_guard lock(m_mutex);
         const auto event { m_link.receive(result, frame, m_transportWrite) };
-        if ((event == Event::Acknowledged) || (event == Event::Retransmitted) || (event == Event::Failed))
+        if (isWriteEvent(event))
             m_writeEvent = event;
         return event;
     }
 
-    //! @return Whether the outstanding I-frame was ACKed. The reader retransmits it after a NACK,
-    //! this thread after a timeout.
-    bool waitForAcknowledge()
+    //! @param payload The payload of the outstanding I-frame, for a chunked link to retransmit it
+    //! @return Whether the outstanding I-frame was ACKed. A buffered link retransmits it after a
+    //! NACK in the reader, and after a timeout in this thread; a chunked one both in this thread.
+    bool waitForAcknowledge([[maybe_unused]] std::span<const uint8_t> payload)
     {
+        [[maybe_unused]] uint8_t retries { 0 };
+
         for (;;) {
-            switch (waitForWriteEvent()) {
-            case Event::Acknowledged:
+            const auto event { waitForWriteEvent() };
+            if (event == Event::Acknowledged)
                 return true;
-            case Event::Failed:
-                return false;
-            case Event::None: {
-                // None when the ACK came meanwhile: the next wait returns it
-                std::lock_guard lock(m_mutex);
-                if (m_link.timeout(m_transportWrite) == Event::Failed)
+
+            std::lock_guard lock(m_mutex);
+            if constexpr (LinkMode == Mode::Buffered) {
+                if (event == Event::Failed)
                     return false;
-                break;
-            }
-            case Event::Retransmitted:
-            case Event::Data:
-            case Event::Duplicate:
-                break;
+                // Timed out, unless the ACK came meanwhile: then the next wait returns it
+                if ((event == Event::None) && (m_link.timeout(m_transportWrite) == Event::Failed))
+                    return false;
+            } else {
+                if (event == Event::None) {
+                    // Answered meanwhile: the next wait returns it
+                    if (!m_link.outstanding())
+                        continue;
+                    m_link.timeout();
+                }
+
+                // NACKed or timed out: send it again until the retries are used
+                if ((retries >= m_writeRetries) || (m_link.resend(payload, m_transportWrite) <= 0))
+                    return false;
+                retries++;
             }
         }
     }
@@ -265,7 +294,8 @@ private:
     std::array<uint8_t, ReadChunkSize> m_readChunk {};
     std::span<const uint8_t> m_pending {};
     uint16_t m_writeTimeout;
-    bool m_writing { false }; // A write() owns the link's write buffer, guarded by m_mutex
+    uint8_t m_writeRetries; // A chunked link counts its retransmissions here
+    bool m_writing { false }; // A write() owns the outstanding I-frame, guarded by m_mutex
     std::atomic<Event> m_writeEvent { Event::None };
     std::atomic<bool> m_stopped { false };
 };
