@@ -134,7 +134,23 @@ protected:
             return result;
 
         state.sendSequenceNumber = sequenceNumber;
-        m_outstanding = { .address = address, .sequenceNumber = sequenceNumber, .pending = true };
+        m_outstanding = { .address = address, .sequenceNumber = sequenceNumber, .pending = true, .sent = true };
+        return result;
+    }
+
+    //! @brief Sends the last I-frame again, with its sequence number: outstanding again on success
+    //! @param payload The payload it was sent with, as it isn't kept
+    //! @param send Encodes and writes the frame: int(const Frame&), > 0 on success
+    //! @return The result of send(), or -EINVAL for no payload or when no I-frame was sent yet
+    template <typename Send>
+    int resendInformation(std::span<const uint8_t> payload, Send&& send)
+    {
+        if (payload.empty() || !m_outstanding.sent)
+            return -EINVAL;
+
+        const auto result { send(Frame { m_outstanding.address, FrameType::Information, m_outstanding.sequenceNumber, payload }) };
+        if (result > 0)
+            m_outstanding.pending = true;
         return result;
     }
 
@@ -155,6 +171,7 @@ private:
         Address address { AddressBroadcast };
         uint8_t sequenceNumber { 0 };
         bool pending { false };
+        bool sent { false }; // An I-frame was sent: address and sequence number are of the last one
     };
 
     AddressState& find(Address address)
@@ -210,9 +227,10 @@ template <Mode LinkMode, size_t MaxAddresses = HDLCPP_MAX_ADDRESSES>
 class Link;
 
 //! @brief A link without a write buffer: frames are encoded through a small chunk, and an I-frame
-//! that isn't acknowledged can't be retransmitted
+//! that isn't acknowledged is Lost, as the Link can't retransmit it on its own
 //!
-//! For where memory is short and the peer copes with a lost frame (e.g. an MCU talking to its host).
+//! For where memory is short and the peer copes with a lost frame (e.g. an MCU talking to its host),
+//! or where the caller still has the payload to resend() it (e.g. Blocking<Mode::Chunked>).
 template <size_t Addresses>
 class Link<Mode::Chunked, Addresses> : public Detail::LinkState<Addresses> {
     using Received = typename Detail::LinkState<Addresses>::Received;
@@ -245,6 +263,18 @@ public:
     int send(Address address, std::span<const uint8_t> payload, Write&& write)
     {
         return this->information(address, payload, [this, &write](const Frame& frame) { return encode(frame, m_chunk, write); });
+    }
+
+    //! @brief Sends the last I-frame again with its sequence number, e.g. after it was Lost
+    //! @details The Link doesn't keep the frame: pass the same payload as to send(). It is
+    //! outstanding again, and a receiver that got it before takes it as a duplicate.
+    //! @param write Called with each chunk: int(std::span<const uint8_t>), > 0 on success
+    //! @return The encoded size, or a negative error code from <cerrno> (-EINVAL for no payload or
+    //! when no I-frame was sent yet) or the result of the first failed write()
+    template <typename Write>
+    int resend(std::span<const uint8_t> payload, Write&& write)
+    {
+        return this->resendInformation(payload, [this, &write](const Frame& frame) { return encode(frame, m_chunk, write); });
     }
 
     //! @brief Sends a UI frame: no sequence number and never acknowledged

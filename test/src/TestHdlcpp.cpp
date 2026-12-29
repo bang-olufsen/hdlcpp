@@ -492,6 +492,59 @@ TEST_CASE("link chunked", "[core][chunked]")
         CHECK(decode.frames.back().sequenceNumber == 1);
     }
 
+    SECTION("A lost I-frame can be resent with its sequence number")
+    {
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        const auto sent { joined(writes) };
+        CHECK(receive(nack(0x01, 1)) == Event::Lost);
+
+        writes.frames.clear();
+        CHECK(link.resend({ &s_data, 1 }, writes) == static_cast<int>(sent.size()));
+        CHECK(joined(writes) == sent);
+        CHECK(link.outstanding());
+        CHECK(receive(ack(0x01, 2)) == Event::Acknowledged);
+
+        // Also after a timeout
+        writes.frames.clear();
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        const auto next { joined(writes) };
+        CHECK(link.timeout() == Event::Lost);
+        writes.frames.clear();
+        CHECK(link.resend({ &s_data, 1 }, writes) > 0);
+        CHECK(joined(writes) == next);
+        CHECK(receive(ack(0x01, 3)) == Event::Acknowledged);
+    }
+
+    SECTION("A resent I-frame is a duplicate for a receiver that got it")
+    {
+        std::array<uint8_t, 4> peerChunk {};
+        ChunkedLink peer { peerChunk };
+        Writes acks;
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        REQUIRE(link.resend({ &s_data, 1 }, writes) > 0);
+
+        DecodeAll decode;
+        decode.push(joined(writes));
+        REQUIRE(decode.frames.size() == 2);
+        CHECK(peer.receive(Hdlcpp::DecodeResult::Complete, decode.frames[0], acks) == Event::Data);
+        CHECK(peer.receive(Hdlcpp::DecodeResult::Complete, decode.frames[1], acks) == Event::Duplicate);
+    }
+
+    SECTION("Resend needs a sent I-frame and a payload, and fails like send")
+    {
+        CHECK(link.resend({ &s_data, 1 }, writes) == -EINVAL);
+        CHECK(writes.frames.empty());
+
+        REQUIRE(link.send(0x01, { &s_data, 1 }, writes) > 0);
+        link.release();
+        CHECK(link.resend({}, writes) == -EINVAL);
+        CHECK_FALSE(link.outstanding());
+
+        const auto failing = [](std::span<const uint8_t>) { return -EIO; };
+        CHECK(link.resend({ &s_data, 1 }, failing) == -EIO);
+        CHECK_FALSE(link.outstanding());
+    }
+
     SECTION("UI frames")
     {
         CHECK(link.sendUnnumbered(Hdlcpp::AddressBroadcast, { &s_data, 1 }, writes) == sizeof(frameUnnumbered));
