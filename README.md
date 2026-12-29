@@ -19,7 +19,7 @@ Include `<hdlcpp/Hdlcpp.hpp>`, then pick one of three ways to use it:
 | | `Link<Mode::Chunked>` | `Link<Mode::Buffered>` | `Blocking` |
 | --- | --- | --- | --- |
 | Blocks | No | No | Yes |
-| Memory for sending | A small chunk | The largest encoded frame | The largest encoded frame |
+| Memory for sending | A small chunk | The largest encoded frame | The largest encoded frame, or a small chunk |
 | Retransmits | No | Yes | Yes |
 | Timeouts kept by | You | You | `write()` |
 | Use it for | An MCU short of RAM | An MCU event loop or work queue | Linux, or an RTOS with threads |
@@ -31,6 +31,7 @@ flowchart LR
     chunked["Link#60;Mode::Chunked#62;"] --> core["Decoder, encode(),<br/>sequence numbers"]
     buffered["Link#60;Mode::Buffered#62;"] --> core
     blocking["Blocking"] --> buffered
+    blocking -- "Mode::Chunked" --> chunked
 ```
 
 The examples below use a UART: `uartWrite()` writes to it, and returns > 0 on success.
@@ -41,7 +42,7 @@ int uartWrite(std::span<const uint8_t> data);
 
 ## `Link<Mode::Chunked>`: no write buffer
 
-Frames are encoded through a small chunk buffer, and written chunk by chunk. The frame isn't kept, so **it can't be retransmitted**: when it is NACKed or not ACKed in time, it is `Lost`. Use it where RAM is short and the application can cope with a lost frame, e.g. by asking again.
+Frames are encoded through a small chunk buffer, and written chunk by chunk. The frame isn't kept, so **the link can't retransmit it**: when it is NACKed or not ACKed in time, it is `Lost`. Use it where RAM is short and the application can cope with a lost frame, e.g. by asking again, or still has the payload: `resend()` sends it again with its sequence number.
 
 ```cpp
 using Link = Hdlcpp::Link<Hdlcpp::Mode::Chunked>;
@@ -230,6 +231,13 @@ void anyThread(std::span<const uint8_t> data)
 
 The write timeout (100 ms) and retries (1) are the last constructor arguments.
 
+`Blocking<Mode::Chunked>` behaves the same with a small chunk instead of the write buffer: the payload passed to `write()` is valid until it returns, so `write()` encodes it again through the chunk to retransmit it. It suits an MCU with threads but little RAM:
+
+```cpp
+std::array<uint8_t, 64> chunk;
+Hdlcpp::Blocking<Hdlcpp::Mode::Chunked> hdlcpp { uartRead, uartWrite, readBuffer, chunk };
+```
+
 ```mermaid
 flowchart LR
     writers["Writer threads"] -- "write()" --> blocking["Blocking"]
@@ -276,7 +284,7 @@ Every address has its own sequence numbers. A link keeps them for `MaxAddresses`
 ```cpp
 using HostLink = Hdlcpp::Link<Hdlcpp::Mode::Chunked, 1>;   // Point-to-point
 using BusLink = Hdlcpp::Link<Hdlcpp::Mode::Buffered, 16>;
-using Host = Hdlcpp::Blocking<1>;
+using Host = Hdlcpp::Blocking<Hdlcpp::Mode::Buffered, 1>;
 ```
 
 ### Stop-and-wait
