@@ -19,7 +19,7 @@ CPMAddPackage(
 CPMAddPackage(
     NAME pybind11
     GIT_REPOSITORY https://github.com/pybind/pybind11
-    VERSION 2.9.2
+    VERSION 2.13.6
     SOURCE_DIR ../src/external/pybind11
     DOWNLOAD_ONLY True
 )
