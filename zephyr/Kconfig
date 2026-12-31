@@ -1,0 +1,16 @@
+config HDLCPP
+	bool "hdlcpp HDLC framing"
+	depends on CPP
+	depends on STD_CPP_VERSION >= 202002
+	# <span>, <array> and <algorithm> are not in the minimal C++ library
+	select REQUIRES_FULL_LIBCPP
+	help
+	  Header-only HDLC framing (hdlcpp), to use in one of two ways:
+
+	  - Hdlcpp::Hdlcpp: non-blocking. Frames are written through a chunk
+	    buffer and not kept: the caller retransmits with resend().
+	  - Hdlcpp::Blocking (#include <hdlcpp/Blocking.hpp>): blocking
+	    read()/write() for threads, on a k_mutex and k_msleep().
+
+	  Hdlcpp::Hdlcpp does no I/O, takes no locks, doesn't allocate and doesn't
+	  block.
